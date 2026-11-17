@@ -1,0 +1,728 @@
+# -*- coding: utf-8 -*-
+"""
+灭火场景异构多智能体动态联盟任务分配 —— 事件驱动仿真器（模型 v3）
+=================================================================
+架构参照 Yi Mei 组 GPHH 的 Java 实现（DecisionProcess + PriorityQueue<Event>
++ RoutingPolicy + PoolFilter + TieBreaker），此处用 heapq 替代 PriorityQueue。
+
+------------------------------------
+本文件每个关键结构都能在 refs/ 下的开源实现中找到原型：
+
+  本文件                           原型（相对 codes/refs/）
+  ------------------------------   ------------------------------------------
+  Simulator 整体架构               maclachlanjj/gphhucarp (Java)
+                                   DecisionProcess + PriorityQueue<Event>
+                                   + PoolFilter + RoutingPolicy + TieBreaker
+  __init__ 状态初始化              MPDA_Preliminary/Decode/decodeBase.py:114
+                                   initStates()  —— rob.ability/vel、
+                                   task.cState/cRate、decodeTime=0
+  _execution_stage 取最早事件      MPDA_ACO/.../mpdaEventDecode.py:276
+                                   findActionID() —— 扫描全部机器人取
+                                   min(arriveTime, leaveTime)；此处改用
+                                   heapq（与 Java 版优先队列同构，O(log n)）
+  coalition[j] 联盟集合            MPDA_ACO:307 / decodeBase.py:311
+                                   findCoordRobot() —— 取同 taskID 的机器人
+  _refresh_task_events 共享 ct     MPDA_ACO:186-191
+                                   coordLst = findCoordRobot(actionID)
+                                   for coordID in coordLst:
+                                       coordRob.leaveTime = leaveTime
+                                   —— 同任务协同者共享同一离开时刻
+  _on_complete 集体释放            MPDA_ACO:201-207
+                                   task.cmpltTime = rob.leaveTime 后为
+                                   coordLst 中每个机器人补发 leave 事件
+  travel_time                      MPDA_ACO:365 / decodeBase.py:329
+                                   calRoadDur() —— roadDur = dis / rob.vel
+  _decide + _dispatch              MPDA_ACO:326 updateRobLeaveCond()
+                                   —— 顺次找下一个未完成任务，且要求
+                                   arriveTime <= cmpltTime（赶得上才去）
+  ct = INF（能力不足等待支援）      MPDA_ACO:180 leaveTime = float_info.max
+  filter_ / policy 分离            gphhucarp: PoolFilter / RoutingPolicy
+                                   两个接口，使替换 RCS 时主循环不动
+
+与原版的三处**必要**偏离（因模型 v3 与旧版 MPDA 不同，不可直接沿用）
+--------------------------------------------------------------------
+D1 火势模型：原版 cState *= exp(rate*dt)、完成判据为降到阈值 0.1；
+   v3 为线性 q = q0 + γ(t-t0) - A(t)，完成判据为降到 0。故动力学重写。
+D2 数据结构：原版每步线性扫描全部机器人（O(M)），此处用优先队列，
+   以便塞入新增的 DEPLETE / REFILL 两类事件。
+D3 新增灭火剂与强制补给、火势反弹、T^un/T^done 拆分：原版无对应实现。
+
+相对论文（Gao et al. TCYB 2022）的三处 v3 扩展
+---------------------------------------------
+1. 灭火剂与强制补给
+   智能体带 (B_k, r_k, tau_k)。仅在作业状态（隶属某联盟）消耗灭火剂：
+       b_k(t) = B_k - r_k * w_k(t)          # w_k 为补给以来的累计作业时长
+   b_k 归零时**强制**中断作业返回补给点，耗时 d_{k0}/s_k + tau_k，
+   补给完成后 b_k 复位为 B_k、w_k 清零。补给不是决策点。
+
+2. 异构移动速度 s_k
+   行驶时间 = 距离 / s_k（论文中 s_k ≡ 1，此处为其推广）。
+
+3. 火势反弹
+   补给撤离使 |C_j| 减小、U(C_j) 下降，净速率 γ_j - U(C_j) 可能由负转正，
+   火势重新上升。仿真器在每次联盟变动时重算扑灭时刻 ct_j。
+
+事件类型（优先级：同时刻按 kind 升序处理）
+------------------------------------------
+COMPLETE(0) 火点扑灭，联盟集体释放
+ARRIVE (1)  智能体抵达火点
+DEPLETE(2) 灭火剂耗尽，个体强制撤离
+REFILL (3) 补给完成，转为可用
+
+建模假设（模型 v3 未明确之处，此处显式声明）
+--------------------------------------------
+A1 智能体在联盟中即视为作业状态，即使 U(C_j) <= γ_j（等待支援）也消耗灭火剂。
+A2 行驶与补给途中不消耗灭火剂。
+A3 联盟能力不足时智能体**原地等待支援**（与论文 Algorithm 2 line 13 一致），
+   可用 wait_strategy="release" 改为放弃并释放。
+"""
+
+import heapq
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Tuple
+
+# 事件类型（数值即同时刻的优先级）
+COMPLETE, ARRIVE, DEPLETE, REFILL = 0, 1, 2, 3
+
+# 智能体状态
+IDLE, TRAVEL, WORK, BACK, FILLING = 0, 1, 2, 3, 4
+STATE_NAME = {IDLE: "待命", TRAVEL: "前往", WORK: "作业",
+              BACK: "返程", FILLING: "补给"}
+
+INF = float("inf")
+EPS = 1e-12
+
+
+class DeadlockError(RuntimeError):
+    """所有智能体都在等待支援且无可执行事件时抛出。"""
+
+
+@dataclass
+class Event:
+    time: float
+    rob: int
+    task: int
+    kind: int
+    epoch: int = 0
+
+    def __lt__(self, other):
+        return (self.time, self.kind) < (other.time, other.kind)
+
+
+@dataclass
+class SimResult:
+    makespan: float = INF
+    completed_all: bool = False
+    ct: List[float] = field(default_factory=list)
+    collab_sizes: List[int] = field(default_factory=list)
+    n_events: int = 0
+    n_decisions: int = 0
+    n_refill: int = 0          # 补给次数
+    n_deplete: int = 0         # 灭火剂耗尽次数
+    n_rebound: int = 0         # 联盟缩减导致净速率由负转正的次数（火势反弹）
+    max_residual: float = 0.0  # max|q(ct)|，应≈0，校验 ct 求解精度
+    robot_busy_time: List[float] = field(default_factory=list)
+    robot_work_time: List[float] = field(default_factory=list)
+    log: List[str] = field(default_factory=list)
+
+
+class Simulator:
+    """反应式仿真器。
+
+    参数
+    ----
+    ins      : Instance
+    policy   : RCS 打分函数 (sim, rob, task, t) -> float，越大越优先
+    filter_  : 候选过滤 (sim, rob, t, cands) -> cands，对应 PoolFilter
+    mode     : "agent" = 方式一（智能体触发，逐个加入）
+               "task"  = 方式二（任务触发，一次性构建联盟）
+    wait_strategy : "stay"（能力不足时原地等待支援，论文一致）
+                    "release"（能力不足时放弃并释放）
+    """
+
+    def __init__(self, ins, policy: Callable, filter_: Optional[Callable] = None,
+                 mode: str = "agent", verbose: bool = False,
+                 wait_strategy: str = "stay", phi: int = 10):
+        self.ins = ins
+        self.policy = policy
+        self.filter_ = filter_
+        self.mode = mode
+        self.verbose = verbose
+        self.wait_strategy = wait_strategy
+        self.phi = phi
+
+        N, M = ins.N, ins.M
+        self.N, self.M = N, M
+
+        # --- 火点状态 ---
+        self.detected = [False] * N
+        self.completed = [False] * N
+        self.q = [0.0] * N
+        self.t_last = [0.0] * N
+        self.coalition = [set() for _ in range(N)]
+        self.ct = [INF] * N
+        self.first_start = [INF] * N
+        self.final_coalition = [0] * N
+        self.final_q = [0.0] * N
+        self.archive: List[float] = []
+        self._cand_cache: Optional[List[int]] = None
+        self._n_un_cache = 0          # 决策阶段内缓存的 |T^un(t)|
+        self._n_idle_cache = 0        # 决策阶段内缓存的待命智能体数
+        self.pending_u = [0.0] * N    # 在途智能体能力之和（增量维护，
+                                      # 取代 _pending_power 的 O(M) 扫描）
+        self._det_ptr = 0             # t0 升序，检测用指针推进（O(1) 摊还）
+
+        # --- 智能体状态 ---
+        self.rob_state = [IDLE] * M
+        self.rob_task = [-1] * M             # 当前/目标火点
+        self.rob_pos = [ins.depot] * M
+        self.rob_epoch = [0] * M
+        self.rob_target = [-1] * M           # 在途目标（供 cluster filter 参考）
+        self.rob_arrive_t = [INF] * M        # 预计到达时刻
+        self.b = list(ins.B)                 # 剩余灭火剂
+        self.b_t = [0.0] * M                 # 灭火剂上次结算时刻
+        self.rob_busy = [0.0] * M            # 累计作业+行驶+返程时间
+        self.rob_work = [0.0] * M            # 累计作业时间
+        self.rob_last_t = [0.0] * M
+
+        # --- 统计 ---
+        self.t = 0.0
+        self.n_events = 0
+        self.n_decisions = 0
+        self.n_refill = 0
+        self.n_deplete = 0
+        self.n_rebound = 0
+        self.log: List[str] = []
+
+    # ===================================================================== #
+    # 火势动力学
+    # ===================================================================== #
+    def _advance(self, j: int, t: float) -> None:
+        """把火点 j 的火势推进到 t（分段线性积分）。"""
+        if self.completed[j] or not self.detected[j]:
+            return
+        dt = t - self.t_last[j]
+        if dt <= 0:
+            return
+        self.q[j] = max(0.0, self.q[j] + (self.ins.gamma[j] - self._coalition_power(j)) * dt)
+        self.t_last[j] = t
+
+    def _sync_all(self, t: float) -> None:
+        for j in range(self.N):
+            self._advance(j, t)
+
+    def _coalition_power(self, j: int) -> float:
+        """U(C_j) = Σ_{k∈C_j} u_k（式 \ref{eq:joint}），只含已抵达的智能体。"""
+        u = self.ins.u
+        return sum(u[k] for k in self.coalition[j])
+
+    def _pending_power(self, j: int) -> float:
+        """已指派但仍在途的智能体能力之和（由 pending_u 增量维护，O(1)）。"""
+        return self.pending_u[j]
+
+    def _clear_target(self, k: int) -> None:
+        """清除在途目标并同步扣减 pending_u。"""
+        tgt = self.rob_target[k]
+        if tgt >= 0:
+            self.pending_u[tgt] -= self.ins.u[k]
+            self.rob_target[k] = -1
+
+    def projected_power(self, j: int) -> float:
+        """含在途智能体的预期联盟能力。"""
+        return self._coalition_power(j) + self._pending_power(j)
+
+    def current_demand(self, j: int, t: float) -> float:
+        """预测火点 j 在 t 时刻的火势（不改变状态）。"""
+        if self.completed[j] or not self.detected[j]:
+            return 0.0
+        dt = t - self.t_last[j]
+        return max(0.0, self.q[j] + (self.ins.gamma[j] - self._coalition_power(j)) * dt)
+
+    # ===================================================================== #
+    # 灭火剂
+    # ===================================================================== #
+    def _consume(self, k: int, t: float) -> None:
+        """把智能体 k 的灭火剂结算到时刻 t（仅作业状态消耗，假设 A2）。"""
+        if self.rob_state[k] == WORK:
+            dt = t - self.b_t[k]
+            if dt > 0:
+                self.b[k] = max(0.0, self.b[k] - self.ins.r[k] * dt)
+        self.b_t[k] = t
+
+    def _deplete_time(self, k: int, t: float) -> float:
+        """按当前余量预测灭火剂耗尽时刻。"""
+        if self.ins.r[k] <= 0:
+            return INF
+        return t + self.b[k] / self.ins.r[k]
+
+    def remaining_budget(self, k: int) -> float:
+        """G_k^rem(t) = u_k * b_k(t) / r_k：剩余可压制总量。"""
+        return self.ins.u[k] * self.b[k] / self.ins.r[k]
+
+    # ===================================================================== #
+    # 检测
+    # ===================================================================== #
+    def _detect(self, t: float) -> List[int]:
+        """t0 升序，故用指针推进，摊还 O(1)（原版每步全量扫描 O(N)）。"""
+        newly = []
+        t0, q0 = self.ins.t0, self.ins.q0
+        while self._det_ptr < self.N and t0[self._det_ptr] <= t:
+            j = self._det_ptr
+            self.detected[j] = True
+            self.q[j] = q0[j]
+            self.t_last[j] = t0[j]
+            self._advance(j, t)
+            newly.append(j)
+            self._det_ptr += 1
+        return newly
+
+    def _undetected_next_time(self) -> Optional[float]:
+        return self.ins.t0[self._det_ptr] if self._det_ptr < self.N else None
+
+    # ===================================================================== #
+    # 任务集合（v3：T^un / T^done 显式拆分）
+    # ===================================================================== #
+    def T_un(self) -> List[int]:
+        """T^{un}(t)：已检测且未扑灭。"""
+        return [j for j in range(self.N) if self.detected[j] and not self.completed[j]]
+
+    def T_done(self) -> List[int]:
+        """T^{done}(t)：已扑灭。"""
+        return [j for j in range(self.N) if self.completed[j]]
+
+    def _candidates(self) -> List[int]:
+        return self.T_un()
+
+    def n_un(self) -> int:
+        return sum(1 for j in range(self.N)
+                   if self.detected[j] and not self.completed[j])
+
+    def n_idle(self) -> int:
+        return sum(1 for k in range(self.M) if self.rob_state[k] == IDLE)
+
+    def n_un_fast(self) -> int:
+        """|T^un(t)|。决策阶段内由 _decision_stage 缓存，O(1)。
+
+        GP 终端需要它，而每对（智能体, 火点）都重算一次 O(N) 会成为瓶颈。
+        """
+        return self._n_un_cache
+
+    def n_idle_fast(self) -> int:
+        """待命智能体数。决策阶段开始时缓存，O(1)。"""
+        return self._n_idle_cache
+
+    # ===================================================================== #
+    # GP 终端集访问器（v3 第 IX 节）
+    # ===================================================================== #
+    def travel_time(self, k: int, j: int) -> float:
+        """d_{ij}/s_k：智能体 k 到火点 j 的旅行时间。
+
+        同 MPDA_ACO:365 / decodeBase.py:329 的 calRoadDur()（dis / rob.vel），
+        旧版 vel 为每机器人常量，v3 中即 s_k。
+        """
+        px, py = self.rob_pos[k]
+        tx, ty = self.ins.task_loc[j]
+        d = ((px - tx) ** 2 + (py - ty) ** 2) ** 0.5
+        return d / self.ins.s[k]
+
+    def _travel(self, rob: int, task: int) -> float:
+        return self.travel_time(rob, task)
+
+    def elapsed(self, j: int, t: float) -> float:
+        """t - t_{0,j}。"""
+        return max(0.0, t - self.ins.t0[j])
+
+    def coal_size(self, j: int) -> int:
+        """|C_j|。"""
+        return len(self.coalition[j])
+
+    def suppression_gap(self, j: int) -> float:
+        """γ_j - U(C_j)：>0 表示压不住。终端集中用于引导规则避免过度集中。"""
+        return self.ins.gamma[j] - self._coalition_power(j)
+
+    def net_rate(self, j: int) -> float:
+        """U(C_j) - γ_j：>0 表示正在压制。"""
+        return self._coalition_power(j) - self.ins.gamma[j]
+
+    def release_time(self, k: int) -> float:
+        """预计释放时刻（在途=到达时刻，作业=扑灭或耗尽中较早者，返程=补给完成）。"""
+        if self.rob_state[k] == IDLE:
+            return self.t
+        if self.rob_state[k] in (TRAVEL, BACK, FILLING):
+            return self.rob_arrive_t[k]
+        # WORK
+        j = self.rob_task[k]
+        U = self._coalition_power(j)
+        g = self.ins.gamma[j]
+        ct = (self.t + self.q[j] / (U - g)) if U > g + EPS else INF
+        return min(ct, self._deplete_time(k, self.t))
+
+    # ===================================================================== #
+    # 决策阶段
+    # ===================================================================== #
+    def _decide(self, rob: int, t: float) -> Optional[int]:
+        # 对应 MPDA_ACO:326 updateRobLeaveCond()：顺次找下一个未完成任务，
+        # 并要求 arriveTime <= cmpltTime（赶得上才去）。原版由编码序列决定
+        # 顺序，此处改为由 policy（即 RCS / GP 树）打分决定。
+        cands = self._cand_cache if self._cand_cache is not None \
+            else self._candidates()
+        if not cands:
+            return None
+        if self.filter_ is not None:
+            cands = self.filter_(self, rob, t, cands)
+            if not cands:
+                return None
+        best, best_score = None, -INF
+        for j in cands:
+            s = self.policy(self, rob, j, t)
+            if s > best_score:
+                best, best_score = j, s
+        self.n_decisions += 1
+        return best
+
+    def _dispatch(self, k: int, j: int, t: float, heap: list) -> None:
+        travel = self.travel_time(k, j)
+        arrive_t = t + travel
+        self.rob_state[k] = TRAVEL
+        self.rob_task[k] = j
+        self.rob_target[k] = j
+        self.rob_arrive_t[k] = arrive_t
+        self.rob_epoch[k] += 1
+        self.rob_last_t[k] = t
+        heapq.heappush(heap, Event(arrive_t, k, j, ARRIVE, self.rob_epoch[k]))
+        if self.verbose:
+            self.log.append(f"  t={t:8.2f} 派工 r{k} -> T{j} "
+                            f"(行驶 {travel:.2f}, 预期到达 {arrive_t:.2f}, "
+                            f"余剂 {self.b[k]:.1f})")
+
+    def _decision_stage(self, idle: List[int], t: float, heap: list) -> List[int]:
+        """返回未能指派的智能体列表。"""
+        if self.mode == "agent":
+            unassigned = []
+            # 论文 Algorithm 1 line 5：按能力升序，弱的先挑
+            for k in sorted(idle, key=lambda k: self.ins.u[k]):
+                j = self._decide(k, t)
+                if j is None:
+                    unassigned.append(k)
+                else:
+                    self._dispatch(k, j, t, heap)
+            return unassigned
+
+        # ---- 方式二：任务触发，一次性构建联盟 ----
+        # 候选火点的**先后顺序**由 RCS 决定（取池中智能体对该火点的最高分），
+        # 这样 GP 进化出的规则在方式二下同样有作用；联盟成员则按"最近优先"
+        # 逐个加入，直到 U(C_j) 超过 γ_j。
+        pool = sorted(idle, key=lambda k: self.ins.u[k], reverse=True)
+        cands = self._candidates()
+        if pool:
+            cands.sort(key=lambda j: -max(self.policy(self, k, j, t)
+                                          for k in pool))
+        for j in cands:
+            if not pool:
+                break
+            U = self.projected_power(j)
+            if U > self.ins.gamma[j] + EPS:
+                continue                       # 已有人在管
+            chosen = []
+            while U <= self.ins.gamma[j] + EPS and pool:
+                k = min(pool, key=lambda k: self.travel_time(k, j))
+                pool.remove(k)
+                chosen.append(k)
+                U += self.ins.u[k]
+            if U > self.ins.gamma[j] + EPS:
+                for k in chosen:
+                    self._dispatch(k, j, t, heap)
+                if self.verbose:
+                    self.log.append(f"  t={t:8.2f} 联盟 T{j} <- {chosen}")
+            else:
+                # 剩余智能体凑不出足够压制能力：归还 pool，等待后续火点或支援。
+                # （此处若直接丢弃 chosen，这些智能体会永久消失，仿真提前终止。）
+                pool.extend(chosen)
+        return pool
+
+    # ===================================================================== #
+    # 联盟事件刷新（v3 核心：联盟变动 -> 重算 ct）
+    # ===================================================================== #
+    def _refresh_task_events(self, j: int, t: float, heap: list,
+                             prev_U: Optional[float] = None) -> None:
+        """联盟变动后，为联盟中每个成员重排 COMPLETE 与 DEPLETE 事件。
+
+        同时实现火势反弹（v3 第 5 节）：成员撤离使 U(C_j) 降到 γ_j 以下时，
+        净速率 γ_j - U(C_j) 由负转正，火势重新上升，此时不产生 COMPLETE 事件。
+
+        prev_U 为变动**前**的联盟能力快照，用于判定反弹。
+
+        对应 MPDA_ACO:186-191：coordLst = findCoordRobot(actionID) 后
+        令每个协同者的 leaveTime 都等于同一个 leaveTime（共享离开时刻）。
+        """
+        g = self.ins.gamma[j]
+        U_now = self._coalition_power(j)
+
+        # 反弹：变动前压得住（U > γ），变动后压不住（U <= γ）
+        if prev_U is not None and prev_U > g + EPS and U_now <= g + EPS:
+            self.n_rebound += 1
+            if self.verbose:
+                self.log.append(
+                    f"  t={t:8.2f} 反弹 T{j}: U {prev_U:.4f}->{U_now:.4f} "
+                    f"<= γ={g:.4f}, 火势回升 q={self.q[j]:.3f}")
+
+        coal = self.coalition[j]
+        if not coal:
+            return
+        for k in coal:
+            self._consume(k, t)
+
+        U = U_now
+        ct = (t + self.q[j] / (U - g)) if U > g + EPS else INF
+
+        for k in coal:
+            self.rob_epoch[k] += 1
+            e = self.rob_epoch[k]
+            if ct < INF:
+                heapq.heappush(heap, Event(ct, k, j, COMPLETE, e))
+            dt = self._deplete_time(k, t)
+            if dt < INF:
+                heapq.heappush(heap, Event(dt, k, j, DEPLETE, e))
+
+    # ===================================================================== #
+    # 事件处理
+    # ===================================================================== #
+    def _on_arrive(self, k: int, j: int, t: float, heap: list) -> List[int]:
+        """抵达火点。返回需要重新决策的智能体列表。"""
+        self._consume(k, t)                       # 途中不消耗，仅结算时间戳
+        self.rob_busy[k] += t - self.rob_last_t[k]
+        self.rob_last_t[k] = t
+        self._clear_target(k)
+
+        if self.completed[j]:
+            self.rob_state[k] = IDLE
+            self.rob_task[k] = -1
+            if self.verbose:
+                self.log.append(f"  t={t:8.2f} 抵达 r{k} -> T{j} 已扑灭，改派")
+            return [k]
+
+        # 若余量已空（异常情形），直接去补给
+        if self.b[k] <= EPS:
+            return self._send_back(k, t, heap)
+
+        if not self.coalition[j]:
+            self.first_start[j] = t
+        self.coalition[j].add(k)
+        self.rob_state[k] = WORK
+        self.rob_task[k] = j
+        self.rob_pos[k] = self.ins.task_loc[j]
+
+        U = self._coalition_power(j)
+        g = self.ins.gamma[j]
+        if U <= g + EPS and self.wait_strategy == "release":
+            self.coalition[j].discard(k)
+            self.rob_state[k] = IDLE
+            self.rob_task[k] = -1
+            if self.verbose:
+                self.log.append(f"  t={t:8.2f} 抵达 r{k} -> T{j} 能力不足，放弃")
+            return [k]
+
+        self._refresh_task_events(j, t, heap)
+        if self.verbose:
+            ct = self.ct_pred(j, t)
+            tag = "等待支援" if ct == INF else f"预计扑灭 {ct:.2f}"
+            self.log.append(f"  t={t:8.2f} 抵达 r{k} -> T{j} "
+                            f"(火势 {self.q[j]:.3f}, |C|={len(self.coalition[j])}, {tag})")
+        return []
+
+    def _send_back(self, k: int, t: float, heap: list) -> List[int]:
+        """灭火剂耗尽（或抵达时已空）：强制撤离返回补给点。
+
+        v3 第 5 节：补给是强制事件，不作决策点。撤离会使 |C_j| 减小，
+        需在撤离**前**取联盟能力快照以判定火势反弹。
+        """
+        j = self.rob_task[k]
+        prev_U = self._coalition_power(j) if j >= 0 else None
+        if j >= 0 and k in self.coalition[j]:
+            self.coalition[j].discard(k)
+        self.rob_state[k] = BACK
+        self.rob_task[k] = -1
+        self._clear_target(k)
+
+        px, py = self.rob_pos[k]
+        dx, dy = self.ins.depot
+        back = ((px - dx) ** 2 + (py - dy) ** 2) ** 0.5 / self.ins.s[k] + self.ins.tau[k]
+        done_t = t + back
+        self.rob_arrive_t[k] = done_t
+        self.rob_epoch[k] += 1
+        self.rob_last_t[k] = t
+        heapq.heappush(heap, Event(done_t, k, -1, REFILL, self.rob_epoch[k]))
+        if self.verbose:
+            self.log.append(f"  t={t:8.2f} 耗尽 r{k} <- T{j} 返程补给 "
+                            f"(耗时 {back:.2f}, 完成于 {done_t:.2f})")
+        # 联盟变动 -> 重算该火点（含火势反弹判定）
+        if j >= 0 and not self.completed[j]:
+            self._refresh_task_events(j, t, heap, prev_U=prev_U)
+        return []
+
+    def _on_complete(self, j: int, t: float, heap: list) -> List[int]:
+        # 对应 MPDA_ACO:201-207：task.cmpltTime = rob.leaveTime，
+        # 再为 findCoordRobot 得到的每个协同者补发 leave 事件。
+        released = sorted(self.coalition[j])
+        self.final_q[j] = self.q[j]
+        self.completed[j] = True
+        self.ct[j] = t
+        self.q[j] = 0.0
+        self.final_coalition[j] = len(released)
+        ep = t - self.first_start[j] if self.first_start[j] < INF else 0.0
+        if len(self.archive) >= self.phi:
+            self.archive.pop(0)
+        self.archive.append(ep)
+        self.coalition[j].clear()
+        for k in released:
+            self._consume(k, t)
+            self.rob_epoch[k] += 1           # 作废该智能体的其它事件
+            self.rob_busy[k] += t - self.rob_last_t[k]
+            self.rob_work[k] += t - self.rob_last_t[k]
+            self.rob_last_t[k] = t
+            self.rob_state[k] = IDLE
+            self.rob_task[k] = -1
+            self._clear_target(k)
+        if self.verbose:
+            self.log.append(f"  t={t:8.2f} 扑灭 T{j} (联盟规模 {len(released)}, ct={t:.2f})")
+        return released
+
+    def _on_refill(self, k: int, t: float) -> List[int]:
+        self.b[k] = self.ins.B[k]
+        self.b_t[k] = t
+        self.rob_pos[k] = self.ins.depot
+        self.rob_state[k] = IDLE
+        self.rob_task[k] = -1
+        self.rob_arrive_t[k] = INF
+        self.rob_busy[k] += t - self.rob_last_t[k]
+        self.rob_last_t[k] = t
+        self.n_refill += 1
+        if self.verbose:
+            self.log.append(f"  t={t:8.2f} 补给完成 r{k} (余剂复位 {self.b[k]:.1f})")
+        return [k]
+
+    def ct_pred(self, j: int, t: float) -> float:
+        """按当前联盟预测的扑灭时刻。"""
+        U = self._coalition_power(j)
+        g = self.ins.gamma[j]
+        if U <= g + EPS:
+            return INF
+        return t + self.q[j] / (U - g)
+
+    # ===================================================================== #
+    # 执行阶段
+    # ===================================================================== #
+    def _execution_stage(self, heap: list) -> Optional[List[int]]:
+        """推进事件，直到有智能体转为待命（可重新决策）或需要检测新火点。
+
+        语义同 MPDA_ACO:276 findActionID()：在全部机器人的
+        arriveTime / leaveTime 中取最小者作为下一个事件。
+        原版每步线性扫描机器人列表（O(M)），此处用 heapq 优先队列
+        （与 gphhucarp 的 PriorityQueue<DecisionProcessEvent> 同构），
+        以便容纳 v3 新增的 DEPLETE / REFILL 事件。
+        """
+        while heap:
+            nxt_det = self._undetected_next_time()
+            if nxt_det is not None and nxt_det < heap[0].time:
+                # 先快进到下一个检测时刻，让决策阶段看到新火点
+                self._sync_all(nxt_det)
+                self._detect(nxt_det)
+                self.t = nxt_det
+                return []
+            ev = heapq.heappop(heap)
+            if ev.epoch != self.rob_epoch[ev.rob]:
+                continue                      # 过期事件
+            self.n_events += 1
+            t = ev.time
+            if t == INF:
+                raise DeadlockError(
+                    f"推进到 ∞：仍剩 {self.n_un()} 个火点未扑灭，"
+                    f"且所有智能体都在等待支援（Σu <= γ）")
+            self._sync_all(t)
+            self.t = t
+
+            if ev.kind == ARRIVE:
+                rel = self._on_arrive(ev.rob, ev.task, t, heap)
+            elif ev.kind == COMPLETE:
+                if self.completed[ev.task]:
+                    continue
+                rel = self._on_complete(ev.task, t, heap)
+            elif ev.kind == DEPLETE:
+                if self.rob_state[ev.rob] != WORK or self.completed[ev.task]:
+                    continue
+                self.n_deplete += 1
+                rel = self._send_back(ev.rob, t, heap)
+            else:  # REFILL
+                rel = self._on_refill(ev.rob, t)
+
+            if rel:
+                return rel
+        return None
+
+    # ===================================================================== #
+    # 主流程
+    # ===================================================================== #
+    def run(self, max_steps: int = 100000, time_limit: Optional[float] = None) -> SimResult:
+        """max_steps  : 迭代步数上限
+        time_limit : 仿真时钟上限，超过即判定"未能在时限内全部扑灭"。
+
+        劣质规则下系统会**真实发散**：若任一时刻只有少数火点被处理，
+        其余火点的总增长速率 Σγ 远大于总压制速率 Σu，火势累积不可收敛。
+        此时 makespan 会趋于天文数字，故需时限熔断，否则空跑到步数上限。
+        默认时限 = 50 × 最后一个火点的检测时刻 + 1e5。
+        """
+        if time_limit is None:
+            time_limit = 50.0 * max(self.ins.t0) + 1e5
+        res = SimResult()
+        heap: list = []
+        self._detect(0.0)
+        idle = list(range(self.M))
+        steps = 0
+
+        while not all(self.completed):
+            steps += 1
+            if steps > max_steps or self.t > time_limit:
+                break
+
+            self._detect(self.t)
+            if idle:
+                idle = self._decision_stage(idle, self.t, heap) or []
+
+            if not heap:
+                nxt = self._undetected_next_time()
+                if nxt is None:
+                    break
+                if nxt > self.t:
+                    self._sync_all(nxt)
+                    self.t = nxt
+                continue
+
+            released = self._execution_stage(heap)
+            if released is None:
+                break
+            idle = idle + released
+
+        res.completed_all = all(self.completed)
+        res.makespan = max(self.ct) if res.completed_all else INF
+        res.ct = list(self.ct)
+        res.collab_sizes = list(self.final_coalition)
+        done = [abs(self.final_q[j]) for j in range(self.N) if self.completed[j]]
+        res.max_residual = max(done) if done else 0.0
+        res.n_events = self.n_events
+        res.n_decisions = self.n_decisions
+        res.n_refill = self.n_refill
+        res.n_deplete = self.n_deplete
+        res.n_rebound = self.n_rebound
+        res.robot_busy_time = list(self.rob_busy)
+        res.robot_work_time = list(self.rob_work)
+        res.log = self.log
+        return res
+
+
+def makespan(ins, policy, filter_=None, mode="agent",
+             wait_strategy="stay", verbose=False) -> Tuple[float, SimResult]:
+    """便捷入口。"""
+    sim = Simulator(ins, policy, filter_=filter_, mode=mode,
+                    wait_strategy=wait_strategy, verbose=verbose)
+    res = sim.run()
+    return res.makespan, res

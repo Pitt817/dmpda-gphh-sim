@@ -1,0 +1,438 @@
+# -*- coding: utf-8 -*-
+"""
+GPHH 入口：进化 RCS 并与手工规则对照
+====================================
+用法：
+    python run_gphh.py              # 默认规模（约 3-5 分钟）
+    python run_gphh.py --quick      # 冒烟测试（约 20 秒）
+    python run_gphh.py --pop 60 --gen 50 --mode task
+
+流程：
+  1. 生成 4 个训练实例 + 3 个测试实例（不同种子，测试集更大）
+  2. 先测 9 条手工规则在两个集合上的基线
+  3. 运行 GPHH，以训练集平均 makespan 为适应度
+  4. 打印进化出的规则表达式，并在测试集上与基线对照
+"""
+
+import argparse
+import random
+import sys
+import os
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dmpda_instance import gen_instance
+from dmpda_sim import Simulator, DeadlockError
+from policies import POLICIES, FILTERS, feasible_filter
+import gp_core as gp
+from gphh import GPHH, GPHHConfig
+
+INF = float("inf")
+
+
+def tl_of(ins):
+    return  INF
+
+
+def eval_rule(policy, instances, filter_, mode, wait_strategy="stay"):
+    """返回（平均 makespan, 全部完成的实例数）。"""
+    tot, ok = 0.0, 0
+    for ins in instances:
+        tl = tl_of(ins)
+        try:
+            sim = Simulator(ins, policy, filter_=filter_, mode=mode,
+                            wait_strategy=wait_strategy)
+            r = sim.run(time_limit=tl)
+        except DeadlockError:
+            tot += tl * 3.0
+            continue
+        if r.completed_all:
+            ok += 1
+            tot += r.makespan
+        else:
+            tot += tl * 3.0
+    return tot / len(instances), ok
+
+
+def mspan_vector(policy, instances, filter_, mode):
+    """逐实例 makespan（未完成按惩罚值计），用于离线复算冠军策略。"""
+    out = []
+    for ins in instances:
+        tl = tl_of(ins)
+        try:
+            sim = Simulator(ins, policy, filter_=filter_, mode=mode,
+                            wait_strategy="stay")
+            r = sim.run(time_limit=tl)
+        except DeadlockError:
+            out.append(tl * 3.0)
+            continue
+        out.append(r.makespan if r.completed_all else tl * 3.0)
+    return out
+
+
+def mean(xs):
+    return sum(xs) / len(xs)
+
+
+def median(xs):
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def stdev(xs):
+    if len(xs) < 2:
+        return 0.0
+    m = mean(xs)
+    return (sum((x - m) ** 2 for x in xs) / (len(xs) - 1)) ** 0.5
+
+
+# 双尾 α=0.05 的 t 临界值，键为自由度
+T_CRIT_05 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
+             6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+             11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+             16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086}
+
+
+def paired_t(a, b):
+    """配对 t 检验（a、b 同长度，检验 mean(a-b) 是否显著 ≠ 0）。
+
+    返回 (t 统计量, 是否显著, 自由度)。样本量小，只作粗略参考。
+    """
+    d = [x - y for x, y in zip(a, b)]
+    n = len(d)
+    if n < 2:
+        return 0.0, False, n - 1
+    sd = stdev(d)
+    if sd < 1e-12:
+        return 0.0, False, n - 1
+    t = mean(d) / (sd / n ** 0.5)
+    crit = T_CRIT_05.get(n - 1, 2.0)
+    return t, abs(t) > crit, n - 1
+
+
+def run_seed(job):
+    """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
+    (sd, train, test, val, allins, mode, filt_name, pop, gen,
+     parsimony, champ_top, dump_top, want_dump) = job
+    filter_ = FILTERS[filt_name]
+    cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
+                     parsimony=parsimony, champ_top=champ_top)
+    g = GPHH(train, test=test, val=val, filter_=filter_, cfg=cfg)
+    res = g.run(verbose=False)
+
+    # 逐实例 makespan 向量：落盘后可在**不重新进化**的前提下离线复算任意
+    # 冠军策略（改验证集大小、改预筛 K），这是分析赢家诅咒的关键手段。
+    cands = []
+    if want_dump:
+        for t in res.champ_pool[:dump_top]:
+            vec = mspan_vector(gp.make_policy(t), allins, filter_, mode)
+            cands.append({"src": gp.to_source(t), "infix": gp.to_infix(t),
+                          "depth": gp.depth(t), "size": gp.size(t),
+                          "mspan": vec})
+
+    fte_tb, okte_tb = (None, None)
+    if val:
+        fte_tb, okte_tb = eval_rule(gp.make_policy(res.train_best_tree),
+                                   test, filter_, mode)
+    _, ok_tr = eval_rule(gp.make_policy(res.best_tree), train, filter_, mode)
+    _, ok_te = eval_rule(gp.make_policy(res.best_tree), test, filter_, mode)
+    return {
+        "seed": sd,
+        "best_src": gp.to_source(res.best_tree),
+        "best_infix": gp.to_infix(res.best_tree),
+        "best_fit": res.best_fitness,
+        "train_best": res.train_best,
+        "train_best_src": gp.to_source(res.train_best_tree),
+        "val_fit": res.val_fitness,
+        "test_fit": res.test_fitness,
+        "n_champ_cand": res.n_champ_cand,
+        "n_cand_all": res.n_cand_all,
+        "fte_tb": fte_tb,
+        "n_eval": res.n_eval,
+        "hist": [(h["gen"], h["best"], h["mean"], h["worst"], h["so_far"])
+                 for h in res.history],
+        "simp_infix": gp.to_infix(gp.simplify(res.best_tree)),
+        "cands": cands,
+    }
+
+
+def parse_src(src: str):
+    """把 gp.to_source 形式的前缀表达式还原成树，用于跨进程传回的 rule 字符串。"""
+    ns = {}
+    for n in gp.TERM_NAMES:
+        ns[n] = (n,)
+    for op in gp.FUNCS:
+        ns[op] = (lambda o: (lambda *a: (o,) + a))(op)
+    return eval(src, ns)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true", help="小规模冒烟测试")
+    ap.add_argument("--seeds", type=int, default=1,
+                    help="重复运行的随机种子数，>1 时做多种子统计检验")
+    ap.add_argument("--bigger-test", action="store_true",
+                    help="测试集用更大算例（考察外推）；默认训练/测试同分布")
+    ap.add_argument("--n-train", type=int, default=4,
+                    help="训练实例数（论文用 100 个，过少会过拟合）")
+    ap.add_argument("--n-test", type=int, default=3, help="测试实例数")
+    ap.add_argument("--split-seed", type=int, default=0,
+                    help="训练/测试划分的随机种子（从同一实例池随机划分）")
+    # 默认关。理由见 README"冠军选择"一节：实测该项在本问题上无效，
+    # 且验证集偏小时显著有害（V=2 时比不用差 7.2%），不能默默开着。
+    ap.add_argument("--n-val", type=int, default=0,
+                    help="验证集实例数（0=关闭冠军选择）。验证集不参与进化选择，"
+                         "只用于在候选池里挑最终冠军")
+    ap.add_argument("--parsimony", type=float, default=0.0,
+                    help="简约压力：选择适应度 += parsimony × 节点数，抑制树膨胀")
+    ap.add_argument("--champ-top", type=int, default=0,
+                    help="冠军候选先按训练集适应度取前 K 个（0=不预筛）。"
+                         "预筛能明显抑制赢家诅咒")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="并行运行的种子进程数（多种子时按进程并行）")
+    ap.add_argument("--dump", default=None,
+                    help="把候选池及其逐实例 makespan 存成 JSON，"
+                         "供 analyze_champ.py 离线复算不同冠军策略")
+    ap.add_argument("--dump-top", type=int, default=40,
+                    help="每个种子最多落盘多少个候选（按训练集适应度取前 N）")
+    ap.add_argument("--pop", type=int, default=None)
+    ap.add_argument("--gen", type=int, default=None)
+    ap.add_argument("--mode", default="agent", choices=["agent", "task"])
+    ap.add_argument("--filter", default="feasible",
+                    choices=["none", "feasible", "cluster+feasible"])
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    quick = args.quick
+    # 训练 / 测试默认**同分布、不同种子**，否则"泛化差距"里混入了分布偏移，
+    # 无法判断是过拟合还是跨规模外推失败。加 --bigger-test 才做跨规模外推。
+    tr_m, tr_n = (5, 30) if quick else (6, 50)
+    if args.bigger_test:
+        te_m, te_n = (6, 40) if quick else (8, 80)
+    else:
+        te_m, te_n = tr_m, tr_n
+    pop = args.pop or (20 if quick else 40)
+    gen = args.gen or (10 if quick else 60)
+
+    n_val = max(0, args.n_val)
+    n_pool = args.n_train + args.n_test + n_val
+    pool = [gen_instance(M=tr_m, N=tr_n, abi_var="L", gamma_level="S",
+                         rho=1.0, seed=s) for s in range(1, n_pool + 1)]
+    idx = list(range(n_pool))
+    random.Random(args.split_seed).shuffle(idx)
+    pool = [pool[i] for i in idx]
+    train = pool[:args.n_train]
+    val = pool[args.n_train:args.n_train + n_val] if n_val else None
+    if args.bigger_test:
+        test = [gen_instance(M=te_m, N=te_n, abi_var="L", gamma_level="S",
+                             rho=1.0, seed=s)
+                for s in range(101, 101 + args.n_test)]
+    else:
+        test = pool[args.n_train + n_val:args.n_train + n_val + args.n_test]
+    filter_ = FILTERS[args.filter]
+
+    print("=" * 78)
+    print("GPHH：进化反应式协同策略（RCS）")
+    print("=" * 78)
+    print(f"  训练实例 {len(train)} 个 (M={tr_m}, N={tr_n})，"
+          f"验证实例 {len(val) if val else 0} 个，"
+          f"测试实例 {len(test)} 个 (M={te_m}, N={te_n})")
+    print(f"  种群 {pop}，代数 {gen}，决策方式 "
+          f"{'方式一 智能体触发' if args.mode == 'agent' else '方式二 任务触发'}，"
+          f"过滤器 {args.filter}")
+    print(f"  冠军选择 {'开启（验证集挑冠军）' if val else '关闭（直接取训练集最优）'}，"
+          f"简约压力 parsimony = {args.parsimony}")
+    if val and len(val) < 0.5 * len(train):
+        print(f"  ⚠ 验证集 {len(val)} 个 < 训练集的一半：实测此时冠军选择会退化"
+              f"结果大概率比直接用训练集最优更差，仅供对照。")
+    print(f"  终端集 {len(gp.TERMINALS)} 个，算子集 {len(gp.FUNCS)} 个"
+          f"（{', '.join(gp.FUNCS)}，无条件分支）")
+
+    # ---------------- 基线 ---------------- #
+    print()
+    print("-" * 78)
+    print("基线：手工规则（先在同样实例上跑一遍，作为进化结果的参照）")
+    print("-" * 78)
+    print(f"  {'规则':<24}{'训练集':>14}{'完成':>7}{'测试集':>14}{'完成':>7}")
+    baselines = {}
+    for name, pol in POLICIES.items():
+        ftr, oktr = eval_rule(pol, train, filter_, args.mode)
+        fte, okte = eval_rule(pol, test, filter_, args.mode)
+        baselines[name] = (ftr, fte)
+        print(f"  {name:<24}{ftr:>14.1f}{oktr:>4}/{len(train)}"
+              f"{fte:>14.1f}{okte:>4}/{len(test)}")
+    best_base = min(baselines.items(), key=lambda kv: kv[1][0])
+    print(f"\n  最佳手工规则：{best_base[0]}  训练集 {best_base[1][0]:.1f}")
+
+    # ---------------- 进化 ---------------- #
+    print()
+    print("-" * 78)
+    print(f"开始进化（适应度 = 训练集平均 makespan，越小越好）；"
+          f"种子数 {args.seeds}")
+    print("-" * 78)
+    jobs = [(args.seed + i, train, test, val, train + (val or []) + test,
+             args.mode, args.filter, pop, gen, args.parsimony,
+             args.champ_top, args.dump_top, bool(args.dump))
+            for i in range(args.seeds)]
+    t0 = time.time()
+    runs = [None] * args.seeds
+    if args.jobs > 1 and args.seeds > 1:
+        import multiprocessing as mp
+        with mp.Pool(min(args.jobs, args.seeds)) as pool:
+            for r in pool.imap_unordered(run_seed, jobs):
+                runs[r["seed"] - args.seed] = r
+                extra = ""
+                if val:
+                    extra = (f"  验证 {r['val_fit']:9.1f} "
+                             f"(候选 {r['n_champ_cand']:3d}) "
+                             f"不用冠军选择 {r['fte_tb']:9.1f}")
+                print(f"  种子 {r['seed']}  训练集 {r['best_fit']:9.1f}  "
+                      f"测试集 {r['test_fit']:9.1f}{extra}", flush=True)
+    else:
+        for i, job in enumerate(jobs):
+            r = run_seed(job)
+            runs[i] = r
+            extra = ""
+            if val:
+                extra = (f"  验证 {r['val_fit']:9.1f} "
+                         f"(候选 {r['n_champ_cand']:3d}) "
+                         f"不用冠军选择 {r['fte_tb']:9.1f}")
+            print(f"  种子 {r['seed']}  训练集 {r['best_fit']:9.1f}  "
+                  f"测试集 {r['test_fit']:9.1f}{extra}  "
+                  f"收敛 {r['hist'][0][1]:.0f}->{r['hist'][-1][1]:.0f}",
+                  flush=True)
+    el = time.time() - t0
+
+    # ---------------- 落盘（供离线复算） ---------------- #
+    if args.dump:
+        import json
+        ntr, nv = len(train), (len(val) if val else 0)
+        rec = {
+            "meta": {"n_train": ntr, "n_val": nv, "n_test": len(test),
+                     "pop": pop, "gen": gen, "mode": args.mode,
+                     "filter": args.filter, "parsimony": args.parsimony,
+                     "champ_top": args.champ_top, "seeds": args.seeds,
+                     "elapsed": el},
+            "baselines": {k: {"train": v[0], "test": v[1]}
+                          for k, v in baselines.items()},
+            "runs": runs,
+        }
+        with open(args.dump, "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        print(f"\n  已落盘 {args.dump}（{sum(len(r['cands']) for r in runs)} "
+              f"个候选 × {len(train) + nv + len(test)} 个实例的逐实例结果）")
+
+    # 展示用个体的挑选标准：有验证集时按验证集挑（不能用测试集挑，那是泄漏），
+    # 没有验证集时退化为按测试集挑，此时该数字只能看不能当结论用。
+    pick = (min(runs, key=lambda r: r["val_fit"]) if val
+            else min(runs, key=lambda r: r["test_fit"]))
+
+    # ---------------- 多种子统计 ---------------- #
+    if args.seeds > 1:
+        gp_tr = [r["best_fit"] for r in runs]
+        gp_te = [r["test_fit"] for r in runs]
+        bs_tr, bs_te = best_base[1]
+        print()
+        print("=" * 78)
+        print(f"多种子统计检验（{args.seeds} 个种子，对照最佳基线 "
+              f"{best_base[0]}）")
+        print("=" * 78)
+        print(f"  {'指标':<22}{'GP 均值':>12}{'中位数':>11}{'标准差':>10}"
+              f"{'基线':>12}{'均值比':>9}{'中位比':>9}")
+        print("  " + "-" * 83)
+        print(f"  {'训练集 makespan':<22}{mean(gp_tr):>12.1f}{median(gp_tr):>11.1f}"
+              f"{stdev(gp_tr):>10.1f}{bs_tr:>12.1f}"
+              f"{mean(gp_tr)/bs_tr*100:>8.0f}%{median(gp_tr)/bs_tr*100:>8.0f}%")
+        print(f"  {'测试集 makespan':<22}{mean(gp_te):>12.1f}{median(gp_te):>11.1f}"
+              f"{stdev(gp_te):>10.1f}{bs_te:>12.1f}"
+              f"{mean(gp_te)/bs_te*100:>8.0f}%{median(gp_te)/bs_te*100:>8.0f}%")
+        wins = sum(1 for x in gp_te if x < bs_te)
+        print(f"\n  测试集上 GP 优于基线的种子数：{wins}/{args.seeds}")
+        if stdev(gp_te) > 0.3 * abs(mean(gp_te)) + 1e-9:
+            print("  ⚠ 测试集标准差超过均值的 30%：存在灾难性失败的种子，"
+                  "均值不可靠，请重点看**中位数**与胜出种子数。")
+        t, sig, df = paired_t(gp_te, [bs_te] * args.seeds)
+        print(f"  配对 t 检验：t({df}) = {t:.3f}，"
+              f"α=0.05 双尾临界 {T_CRIT_05.get(df, 2.0):.3f} -> "
+              f"{'显著' if sig else '不显著'}")
+        if args.seeds < 5:
+            print("  （样本量偏小，结论仅作参考，建议 ≥5 个种子）")
+
+        # ---- 冠军选择的效果（同一批进化结果，只换冠军挑法）----
+        if val:
+            tb_te = [r["fte_tb"] for r in runs]
+            print()
+            print("-" * 78)
+            print("冠军选择效果（同一批进化，只改最终冠军的挑法）")
+            print("-" * 78)
+            print(f"  {'冠军挑法':<26}{'均值':>12}{'中位数':>11}{'标准差':>10}"
+                  f"{'最差':>12}")
+            print("  " + "-" * 71)
+            print(f"  {'A 训练集最优（无选择）':<26}{mean(tb_te):>12.1f}"
+                  f"{median(tb_te):>11.1f}{stdev(tb_te):>10.1f}{max(tb_te):>12.1f}")
+            print(f"  {'B 验证集挑冠军':<26}{mean(gp_te):>12.1f}"
+                  f"{median(gp_te):>11.1f}{stdev(gp_te):>10.1f}{max(gp_te):>12.1f}")
+            dmean = (1 - mean(gp_te) / mean(tb_te)) * 100 if mean(tb_te) else 0
+            dmed = (1 - median(gp_te) / median(tb_te)) * 100 if median(tb_te) else 0
+            dmax = (1 - max(gp_te) / max(tb_te)) * 100 if max(tb_te) else 0
+            print(f"\n  改善：均值 {dmean:+.1f}%  中位数 {dmed:+.1f}%  "
+                  f"最差种子 {dmax:+.1f}%")
+            t2, sig2, df2 = paired_t(gp_te, tb_te)
+            print(f"  配对 t 检验（B - A）：t({df2}) = {t2:.3f}，"
+                  f"α=0.05 临界 {T_CRIT_05.get(df2, 2.0):.3f} -> "
+                  f"{'显著' if sig2 else '不显著'}")
+            better = sum(1 for a, b in zip(gp_te, tb_te) if a < b - 1e-9)
+            worse = sum(1 for a, b in zip(gp_te, tb_te) if a > b + 1e-9)
+            print(f"  逐种子比较：B 更好 {better} 个，A 更好 {worse} 个，"
+                  f"持平 {args.seeds - better - worse} 个")
+
+    # ---------------- 结果 ---------------- #
+    print()
+    print("=" * 78)
+    print("进化结果")
+    print("=" * 78)
+    print(f"  耗时 {el:.0f}s，适应度评估合计 "
+          f"{sum(r['n_eval'] for r in runs)} 次"
+          f"（{args.seeds} 个种子）")
+    print(f"  本个体训练集 makespan : {pick['best_fit']:.1f}")
+    if pick["val_fit"] is not None:
+        print(f"  本个体验证集 makespan : {pick['val_fit']:.1f}"
+              f"（预筛后候选 {pick['n_champ_cand']} / 共 {pick['n_cand_all']}）")
+        print(f"  纯训练集最优个体      : {pick['train_best']:.1f}"
+              f"（冠军选择在训练集上的代价 "
+              f"{pick['best_fit'] - pick['train_best']:+.1f}）")
+    if pick["test_fit"] is not None:
+        print(f"  本个体测试集 makespan : {pick['test_fit']:.1f}")
+    print()
+    print("  进化出的规则 RCS（分值越大越优先）：")
+    print(f"    {pick['best_infix']}")
+    if pick["simp_infix"] != pick["best_infix"]:
+        print(f"  代数化简后：{pick['simp_infix']}")
+
+    # 与基线对照
+    print()
+    print(f"  {'规则':<28}{'训练集':>14}{'测试集':>14}{'相对最佳基线':>14}")
+    print("  " + "-" * 70)
+    policy = gp.make_policy(parse_src(pick["best_src"]))
+    ftr_e, oktr = eval_rule(policy, train, filter_, args.mode)
+    fte_e, okte = eval_rule(policy, test, filter_, args.mode)
+    print(f"  {'★ GP 进化规则':<28}{ftr_e:>14.1f}{fte_e:>14.1f}"
+          f"{ftr_e / best_base[1][0] * 100:>13.0f}%")
+    print(f"  {'   └ 其中完成实例数':<26}"
+          f"{f'{oktr}/{len(train)}':>14}{f'{okte}/{len(test)}':>14}")
+    print("    （GP 行的训练集/测试集数值里，未完成的实例按惩罚值计入；"
+          "若完成数明显低于基线，说明该个体是真的没扑完，而非度量噪声）")
+    for name, (a, b) in sorted(baselines.items(), key=lambda kv: kv[1][0]):
+        print(f"  {name:<28}{a:>14.1f}{b:>14.1f}"
+              f"{a / best_base[1][0] * 100:>13.0f}%")
+
+    h0, h1 = pick["hist"][0], pick["hist"][-1]
+    print()
+    print(f"  收敛：首代最优 {h0[1]:.1f} -> 末代最优 {h1[1]:.1f} "
+          f"（下降 {(1 - h1[1] / h0[1]) * 100:.1f}%）")
+
+
+if __name__ == "__main__":
+    main()

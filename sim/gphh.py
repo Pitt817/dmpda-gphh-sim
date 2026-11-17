@@ -1,0 +1,236 @@
+# -*- coding: utf-8 -*-
+"""
+GPHH：遗传编程超启发式，进化反应式协同策略（RCS）
+=================================================
+优化目标（v3 式 eq:obj）：
+
+    min_{h∈H}  E_{ξ∼Ξ}[ C(h, ξ) ],   C(h,ξ) = max_j ct_j
+
+即用一组**训练实例**上的平均 makespan 作为 GP 个体的适应度，
+再用另一组**测试实例**检验泛化性。GP 树的位置就是 RCS（打分函数），
+仿真主循环完全不动——这正是 GPHH 相对"直接进化调度方案"的优势。
+
+用法见 run_gphh.py。
+"""
+
+import random
+import time
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional
+
+from dmpda_sim import Simulator, DeadlockError
+from policies import FILTERS, feasible_filter
+import gp_core as gp
+
+
+@dataclass
+class GPHHConfig:
+    pop_size: int = 40
+    generations: int = 30
+    tournament: int = 5
+    cx_rate: float = 0.80          # 交叉率
+    mut_rate: float = 0.15         # 变异率
+    elite: int = 2                 # 精英保留数
+    init_min_depth: int = 2
+    init_max_depth: int = 5
+    max_depth: int = 8             # 膨胀控制：树深上限
+    max_size: int = 60             # 膨胀控制：节点数上限
+    parsimony: float = 0.0         # 简约压力：选择适应度 += parsimony * 节点数
+    champ_top: int = 0             # 冠军候选数上限（按训练集适应度预筛，0=不限）
+    mode: str = "agent"            # "agent" 方式一 / "task" 方式二
+    wait_strategy: str = "stay"
+    seed: int = 0
+
+
+@dataclass
+class GPHHResult:
+    best_tree: tuple
+    best_fitness: float
+    test_fitness: Optional[float] = None
+    history: List[dict] = field(default_factory=list)
+    n_eval: int = 0
+    elapsed: float = 0.0
+    val_fitness: Optional[float] = None   # 冠军在验证集上的表现
+    n_champ_cand: int = 0                 # 参与冠军选择的候选数
+    train_best: Optional[float] = None    # 纯训练集最优（未做冠军选择时）
+    train_best_tree: Optional[tuple] = None  # 纯训练集最优个体（对照用）
+    champ_pool: List[tuple] = field(default_factory=list)  # 冠军候选池
+    n_cand_all: int = 0                       # 训练集预筛前的候选总数
+
+
+class GPHH:
+    def __init__(self, train: list, test: Optional[list] = None,
+                 val: Optional[list] = None,
+                 filter_: Optional[Callable] = None, cfg: GPHHConfig = None):
+        self.train = train
+        self.test = test
+        self.val = val              # 验证集：不参与进化选择，仅用于挑冠军
+        self.filter_ = filter_ if filter_ is not None else feasible_filter
+        self.cfg = cfg or GPHHConfig()
+        self.rng = random.Random(self.cfg.seed)
+        self.n_eval = 0
+        self._cache = {}
+
+    # ------------------------------------------------------------------ #
+    # 适应度
+    # ------------------------------------------------------------------ #
+    def _time_limit(self, ins) -> float:
+        return 3.0 * max(ins.t0) + 5000.0
+
+    def evaluate(self, tree: tuple, instances=None) -> float:
+        """平均 makespan；未全部扑灭或死锁时给重罚。"""
+        # 缓存键必须带上实例集，否则训练集与测试集会互相串用结果
+        instances = instances if instances is not None else self.train
+        key = (tree, tuple(id(x) for x in instances))
+        if key in self._cache:
+            return self._cache[key]
+        total = 0.0
+        for ins in instances:
+            tl = self._time_limit(ins)
+            policy = gp.make_policy(tree)
+            try:
+                sim = Simulator(ins, policy, filter_=self.filter_,
+                                mode=self.cfg.mode,
+                                wait_strategy=self.cfg.wait_strategy)
+                res = sim.run(time_limit=tl)
+            except DeadlockError:
+                total += tl * 3.0
+                continue
+            total += res.makespan if res.completed_all else tl * 3.0
+        fit = total / len(instances)
+        self.n_eval += 1
+        self._cache[key] = fit
+        return fit
+
+    # ------------------------------------------------------------------ #
+    # 选择
+    # ------------------------------------------------------------------ #
+    def _selection_fit(self, fits: List[float], pop: List[tuple]) -> List[float]:
+        """选择用的适应度 = 原始适应度 + 简约压力 × 节点数。"""
+        if self.cfg.parsimony <= 0:
+            return list(fits)
+        return [f + self.cfg.parsimony * gp.size(t) for f, t in zip(fits, pop)]
+
+    def _tournament(self, pop: List[tuple], fits: List[float]) -> tuple:
+        best = None
+        bf = float("inf")
+        for _ in range(self.cfg.tournament):
+            i = self.rng.randrange(len(pop))
+            if fits[i] < bf:
+                bf, best = fits[i], pop[i]
+        return best
+
+    def _valid(self, tree: tuple) -> bool:
+        return (gp.depth(tree) <= self.cfg.max_depth
+                and gp.size(tree) <= self.cfg.max_size)
+
+    # ------------------------------------------------------------------ #
+    # 主循环
+    # ------------------------------------------------------------------ #
+    def run(self, verbose: bool = True) -> GPHHResult:
+        cfg = self.cfg
+        t_start = time.time()
+        pop = gp.ramped_population(self.rng, cfg.pop_size,
+                                   cfg.init_min_depth, cfg.init_max_depth)
+        fits = [self.evaluate(t) for t in pop]
+        sel = self._selection_fit(fits, pop)
+
+        best_i = min(range(len(fits)), key=lambda i: fits[i])
+        best, best_fit = pop[best_i], fits[best_i]
+        history = []
+
+        for gen in range(cfg.generations):
+            # --- 精英 ---
+            order = sorted(range(len(pop)), key=lambda i: sel[i])
+            new_pop = [pop[i] for i in order[:cfg.elite]]
+
+            # --- 繁殖 ---
+            while len(new_pop) < cfg.pop_size:
+                r = self.rng.random()
+                if r < cfg.cx_rate:
+                    p1 = self._tournament(pop, sel)
+                    p2 = self._tournament(pop, sel)
+                    c1, c2 = gp.crossover(self.rng, p1, p2, cfg.max_depth)
+                    for c in (c1, c2):
+                        if len(new_pop) < cfg.pop_size and self._valid(c):
+                            new_pop.append(c)
+                elif r < cfg.cx_rate + cfg.mut_rate:
+                    p = self._tournament(pop, sel)
+                    m = gp.mutate(self.rng, p)
+                    if self._valid(m):
+                        new_pop.append(m)
+                else:
+                    new_pop.append(self._tournament(pop, sel))
+
+            pop = new_pop[:cfg.pop_size]
+            fits = [self.evaluate(t) for t in pop]
+            sel = self._selection_fit(fits, pop)
+            gi = min(range(len(fits)), key=lambda i: fits[i])
+            if fits[gi] < best_fit:
+                best, best_fit = pop[gi], fits[gi]
+
+            rec = {
+                "gen": gen + 1,
+                "best": fits[gi],
+                "mean": sum(fits) / len(fits),
+                "worst": max(fits),
+                "so_far": best_fit,
+                "best_tree": pop[gi],
+            }
+            history.append(rec)
+            if verbose:
+                print(f"  gen {gen+1:3d}  最优 {fits[gi]:10.1f}  "
+                      f"均值 {rec['mean']:10.1f}  最差 {rec['worst']:10.1f}  "
+                      f"历史最优 {best_fit:10.1f}")
+
+        # ------------------------------------------------------------ #
+        # 冠军选择（champion selection）
+        # ------------------------------------------------------------ #
+        # 直接用"训练集最优个体"当冠军是 GPHH 里最容易踩的坑：GP 会在训练
+        # 实例上钻空子（例如学到"永远等更多智能体"这类在个别实例上恰好成立、
+        # 换个种子就崩的策略），表现为少数种子灾难性失败（makespan 翻 2-3 倍），
+        # 把多种子均值彻底带偏。
+        # ------------------------------------------------------------ #
+        # 做法是先在**不参与进化**的验证集上给候选打分，再挑冠军。候选池取自
+        # 三个来源，去重后一起比：
+        #   1) 全程训练集最优 best（若验证集可信，它自然会被选中）
+        #   2) 每一代的当世代最优（保留搜索轨迹上的中间形态）
+        #   3) 末代种群（末代整体适应度往往比 best 更稳）
+        # 对应 gphhucarp 等 GPHH 实现的 "best-on-validation" 惯例。
+        champ = best
+        champ_val = None
+        n_cand = 0
+        train_best = best_fit
+        pool_cand = [best]
+        if self.val:
+            cand = [best] + [h["best_tree"] for h in history] + list(pop)
+            uniq = {}
+            for t in cand:
+                k = gp.to_source(t)
+                if k not in uniq:
+                    uniq[k] = t
+            cand = list(uniq.values())
+            # 训练集预筛：只在"训练集上已经够好"的个体里挑冠军。
+            # 不预筛时，验证集会从一堆平庸个体里挑出最稳健的那个（往往是重新
+            # 发现 Nearest 之类），把真正更好但方差略大的个体当噪声淘汰——
+            # 这就是实测到的赢家诅咒，详见 README 的"冠军选择"一节。
+            cand.sort(key=lambda t: self.evaluate(t, self.train))
+            pool_cand = list(cand)          # 完整候选池（按训练集适应度升序）
+            if self.cfg.champ_top and len(cand) > self.cfg.champ_top:
+                cand = cand[:self.cfg.champ_top]
+            n_cand = len(cand)
+            champ = min(cand, key=lambda t: self.evaluate(t, self.val))
+            champ_val = self.evaluate(champ, self.val)
+
+        fit_train = self.evaluate(champ, self.train)
+        res = GPHHResult(best_tree=champ, best_fitness=fit_train,
+                         history=history, n_eval=self.n_eval,
+                         elapsed=time.time() - t_start,
+                         val_fitness=champ_val, n_champ_cand=n_cand)
+        res.n_cand_all = len(pool_cand)          # 预筛前的候选总数
+        res.train_best = train_best      # 纯训练集最优（对照冠军选择的影响）
+        res.train_best_tree = best
+        res.champ_pool = pool_cand       # 按训练集适应度升序的完整候选池
+        if self.test:
+            res.test_fitness = self.evaluate(champ, self.test)
+        return res
