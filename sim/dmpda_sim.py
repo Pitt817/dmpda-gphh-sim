@@ -120,6 +120,7 @@ class SimResult:
     n_refill: int = 0          # 补给次数
     n_deplete: int = 0         # 灭火剂耗尽次数
     n_rebound: int = 0         # 联盟缩减导致净速率由负转正的次数（火势反弹）
+    n_realloc: int = 0         # 全量重分配次数（mode A/B）
     max_residual: float = 0.0  # max|q(ct)|，应≈0，校验 ct 求解精度
     robot_busy_time: List[float] = field(default_factory=list)
     robot_work_time: List[float] = field(default_factory=list)
@@ -136,13 +137,15 @@ class Simulator:
     filter_  : 候选过滤 (sim, rob, t, cands) -> cands，对应 PoolFilter
     mode     : "agent" = 方式一（智能体触发，逐个加入）
                "task"  = 方式二（任务触发，一次性构建联盟）
+               "A"/"B" = v3 联盟重构（一般化触发 + 全量重分配）
     wait_strategy : "stay"（能力不足时原地等待支援，论文一致）
                     "release"（能力不足时放弃并释放）
     """
 
     def __init__(self, ins, policy: Callable, filter_: Optional[Callable] = None,
                  mode: str = "agent", verbose: bool = False,
-                 wait_strategy: str = "stay", phi: int = 10):
+                 wait_strategy: str = "stay", phi: int = 10,
+                 realloc_on_deplete: bool = True):
         self.ins = ins
         self.policy = policy
         self.filter_ = filter_
@@ -150,6 +153,8 @@ class Simulator:
         self.verbose = verbose
         self.wait_strategy = wait_strategy
         self.phi = phi
+        # Q4 消融开关：DEPLETE 撤离是否触发全量重分配（仅 mode A/B 生效）
+        self.realloc_on_deplete = realloc_on_deplete
 
         N, M = ins.N, ins.M
         self.N, self.M = N, M
@@ -192,6 +197,7 @@ class Simulator:
         self.n_refill = 0
         self.n_deplete = 0
         self.n_rebound = 0
+        self.n_realloc = 0
         self.log: List[str] = []
 
     # ===================================================================== #
@@ -441,6 +447,261 @@ class Simulator:
         return pool
 
     # ===================================================================== #
+    # v3 联盟重构：一般化触发 + 全量重分配（mode "A" / "B"）
+    # --------------------------------------------------------------------- #
+    # 触发规则（方案 v3 §3.1）：外部环境事件导致 T_un(t) 或 K(t) 变化 ->
+    # 对 T_un 全集执行一次全量重分配。实现上不做状态差分，而由
+    # _next_event_realloc 的**外部事件白名单**驱动（§3.4 自激排除）：
+    # 重分配自身引起的改派 / 状态变化不回触。
+    #
+    # 火势动力学要求 coalition[j] 始终表示「已抵达作业者」，在途者记在
+    # pending_u[j]。故「清空联盟→重建」是逻辑上的（重新求解全部 C_j），
+    # 物理上只对**真正变化的指派**做改派，dt=0 不推进火势。
+    #
+    # 打分必须在清空前用**真实状态**完成：终端 gap / csz / rel 依赖当前
+    # 联盟，若先清空会让所有任务的 gap 退化为 γ_j，GP 失去态势感知。
+    # ===================================================================== #
+    def _compute_scores(self, T, K, t):
+        """重分配开始前预计算全部 (k,j) 的 RCS 分数。"""
+        self._cand_cache = T
+        self._n_un_cache = len(T)
+        self._n_idle_cache = sum(1 for k in K
+                                 if self.rob_state[k] == IDLE)
+        sc = {}
+        for k in K:
+            for j in T:
+                sc[(k, j)] = self.policy(self, k, j, t)
+        return sc
+
+    def _build_A(self, T, K, t, sc):
+        """方式 A：任务按 max_k RCS 降序，逐个按 RCS 降序吸纳成员至 U>γ。
+
+        任务优先级聚合取 max（与既有方式二一致，保证结果可比）；
+        U(C_j) > γ_j 为硬可行性下界（Q3），「先吸纳谁」全由 RCS 决定。
+        """
+        u, g = self.ins.u, self.ins.gamma
+        order = sorted(T, key=lambda j: (-max(sc[(k, j)] for k in K), j))
+        pool = set(K)
+        assign = {k: -1 for k in K}
+        for j in order:
+            U = 0.0
+            while U <= g[j] + EPS and pool:
+                # 同分时按 k 升序，保证确定性
+                k = max(pool, key=lambda k: (sc[(k, j)], -k))
+                pool.remove(k)
+                assign[k] = j
+                U += u[k]
+        return assign
+
+    def _build_B(self, T, K, t, sc):
+        """方式 B：平行联盟（非 overlapping，Q1 定案）。
+
+        阶段 1 任务集构建：每个 k 独立对 T_un 全部任务算 bid，形成偏好；
+        阶段 2 冲突解决：全部 (k,j) 按 bid 全局降序依次确立指派，
+        「k 只被指派一次」= 非 overlapping，「U[j]>γ_j」= 任务已满。
+        这等价于 Tang et al. 的 winning matrix 共识：bid 最高者胜，
+        落败者（任务已满或已有归属）自动转投自己的次优任务。
+        bid 复用 RCS 打分（不新增 GP 终端），保证 A/B 训练结果可比。
+        """
+        u, g = self.ins.u, self.ins.gamma
+        bids = []
+        for k in K:
+            for j in T:
+                cap = min(1.0, u[k] / max(g[j], EPS))
+                bids.append((sc[(k, j)] * cap, k, j))
+        # bid 降序；同分按 k（时间戳）升序、j 升序 tie-break
+        bids.sort(key=lambda x: (-x[0], x[1], x[2]))
+        assign = {k: -1 for k in K}
+        U = {j: 0.0 for j in T}
+        for _, k, j in bids:
+            if assign[k] >= 0:
+                continue                  # 已有归属 -> 转次优（非 overlapping）
+            if U[j] > g[j] + EPS:
+                continue                  # 任务已满（硬下界已达）
+            assign[k] = j
+            U[j] += u[k]
+        return assign
+
+    def _restore(self, k, j):
+        """重分配后目标不变：恢复原在途 / 作业状态，不动 rob_epoch。"""
+        if self.rob_state[k] == WORK:
+            self.coalition[j].add(k)
+        elif self.rob_state[k] == TRAVEL:
+            self.rob_target[k] = j
+            self.pending_u[j] += self.ins.u[k]
+
+    def _redispatch(self, k, j, t, heap):
+        """新指派或改派：从当前 rob_pos 重算 travel，作废旧事件。"""
+        self._consume(k, t)
+        self.rob_busy[k] += t - self.rob_last_t[k]
+        self.rob_last_t[k] = t
+        self.rob_epoch[k] += 1
+        e = self.rob_epoch[k]
+        travel = self.travel_time(k, j)
+        arrive_t = t + travel
+        self.rob_state[k] = TRAVEL
+        self.rob_task[k] = j
+        self.rob_target[k] = j
+        self.rob_arrive_t[k] = arrive_t
+        self.pending_u[j] += self.ins.u[k]
+        heapq.heappush(heap, Event(arrive_t, k, j, ARRIVE, e))
+        if self.verbose:
+            self.log.append(f"  t={t:8.2f} 重分配 r{k} -> T{j} "
+                            f"(行驶 {travel:.2f}, 到达 {arrive_t:.2f})")
+
+    def _release(self, k, t):
+        """重分配后未获指派：回 IDLE，作废旧事件。"""
+        self._consume(k, t)
+        self.rob_busy[k] += t - self.rob_last_t[k]
+        self.rob_last_t[k] = t
+        self.rob_epoch[k] += 1
+        self.rob_state[k] = IDLE
+        self.rob_task[k] = -1
+
+    def _reallocate(self, t: float, heap: list) -> None:
+        """全量重分配：对 T_un 全集重新求解所有联盟（逻辑清空→重建）。"""
+        T = self.T_un()
+        if not T:
+            return
+        K = [k for k in range(self.M)
+             if self.rob_state[k] not in (BACK, FILLING)]
+        if not K:
+            return
+        self.n_realloc += 1
+
+        sc = self._compute_scores(T, K, t)
+        assign = (self._build_A(T, K, t, sc) if self.mode == "A"
+                  else self._build_B(T, K, t, sc))
+
+        # 重分配前的目标：WORK 用 rob_task，TRAVEL 用 rob_target，IDLE 用 -1
+        old = {}
+        for k in K:
+            s = self.rob_state[k]
+            old[k] = (self.rob_target[k] if s == TRAVEL else
+                      self.rob_task[k] if s == WORK else -1)
+
+        prev_U = {j: self._coalition_power(j) for j in T}
+
+        # 逻辑清空：把 K 从各自 coalition / pending 中摘出（dt=0）
+        for j in T:
+            self.coalition[j].difference_update(K)
+        for k in K:
+            self._clear_target(k)
+
+        # 重建：只有目标变化的智能体才真正改动物理状态
+        for k in K:
+            j = assign.get(k, -1)
+            if j >= 0 and j == old[k]:
+                self._restore(k, j)
+            elif j >= 0:
+                self._redispatch(k, j, t, heap)
+            else:
+                self._release(k, t)
+
+        # 事件重排 + 反弹判定（结果，非触发）
+        # coalition 为空且原本也压不住的任务跳过，避免把「新任务尚未有人
+        # 抵达」误计为反弹（n_rebound 是统计口径，不影响 makespan）。
+        for j in T:
+            if self.coalition[j] or prev_U[j] > self.ins.gamma[j] + EPS:
+                self._refresh_task_events(j, t, heap, prev_U=prev_U[j])
+        self._cand_cache = None
+
+    def _next_event_realloc(self, heap: list) -> Optional[str]:
+        """推进到下一个**外部事件**，返回触发类型；None 表示无可推进。
+
+        白名单（方案 v3 §3.3）：new_task / complete / idle(抵达即空闲) /
+        refill / deplete(受 --realloc-on-deplete 开关)。
+        正常 ARRIVE（TRAVEL→WORK）是上次分配的结果，不触发（自激排除）。
+        """
+        while True:
+            nxt_det = self._undetected_next_time()
+            if not heap:
+                if nxt_det is None:
+                    return None
+                if nxt_det > self.t:
+                    self._sync_all(nxt_det)
+                    self.t = nxt_det
+                self._detect(nxt_det)
+                return "new_task"
+            if nxt_det is not None and nxt_det < heap[0].time:
+                self._sync_all(nxt_det)
+                self._detect(nxt_det)
+                self.t = nxt_det
+                return "new_task"
+            ev = heapq.heappop(heap)
+            if ev.epoch != self.rob_epoch[ev.rob]:
+                continue                      # 过期事件
+            self.n_events += 1
+            t = ev.time
+            if t == INF:
+                raise DeadlockError(
+                    f"推进到 ∞：仍剩 {self.n_un()} 个火点未扑灭，"
+                    f"且所有智能体都在等待支援（Σu <= γ）")
+            self._sync_all(t)
+            self.t = t
+
+            if ev.kind == ARRIVE:
+                rel = self._on_arrive(ev.rob, ev.task, t, heap)
+                if rel:
+                    return "idle"
+                continue                      # 正常抵达：不触发
+            if ev.kind == COMPLETE:
+                if self.completed[ev.task]:
+                    continue
+                self._on_complete(ev.task, t, heap)
+                return "complete"
+            if ev.kind == DEPLETE:
+                if self.rob_state[ev.rob] != WORK or self.completed[ev.task]:
+                    continue
+                self.n_deplete += 1
+                self._send_back(ev.rob, t, heap)
+                if self.realloc_on_deplete:
+                    return "deplete"
+                continue
+            # REFILL
+            self._on_refill(ev.rob, t)
+            return "refill"
+
+    def _run_realloc(self, max_steps: int, time_limit: float) -> SimResult:
+        """mode A/B 的独立主循环。旧 run() 分支完全不动，保证回归可验证。"""
+        # 防御性兜底：run_gphh.tl_of 与 gphh._time_limit 现统一为有限值
+        # 3*max(t0)+5000，正常路径不会再传 INF；这里仅防止未来有人直接以
+        # run(time_limit=INF) 调用 A/B 时发散实例空转到 max_steps 上限。
+        # 发散实例本就判未完成（惩罚值不变），只是避免空转拖慢评估。
+        if time_limit == INF:
+            time_limit = 50.0 * max(self.ins.t0) + 1e5
+        res = SimResult()
+        heap: list = []
+        self._detect(0.0)
+        self._reallocate(0.0, heap)            # 初始触发（t=0）
+        steps = 0
+        while not all(self.completed):
+            steps += 1
+            if steps > max_steps or self.t > time_limit:
+                break
+            trig = self._next_event_realloc(heap)
+            if trig is None:
+                break
+            self._reallocate(self.t, heap)
+
+        res.completed_all = all(self.completed)
+        res.makespan = max(self.ct) if res.completed_all else INF
+        res.ct = list(self.ct)
+        res.collab_sizes = list(self.final_coalition)
+        done = [abs(self.final_q[j]) for j in range(self.N) if self.completed[j]]
+        res.max_residual = max(done) if done else 0.0
+        res.n_events = self.n_events
+        res.n_decisions = self.n_decisions
+        res.n_refill = self.n_refill
+        res.n_deplete = self.n_deplete
+        res.n_rebound = self.n_rebound
+        res.n_realloc = self.n_realloc
+        res.robot_busy_time = list(self.rob_busy)
+        res.robot_work_time = list(self.rob_work)
+        res.log = self.log
+        return res
+
+    # ===================================================================== #
     # 联盟事件刷新（v3 核心：联盟变动 -> 重算 ct）
     # ===================================================================== #
     def _refresh_task_events(self, j: int, t: float, heap: list,
@@ -673,6 +934,8 @@ class Simulator:
         """
         if time_limit is None:
             time_limit = 50.0 * max(self.ins.t0) + 1e5
+        if self.mode in ("A", "B"):
+            return self._run_realloc(max_steps, time_limit)
         res = SimResult()
         heap: list = []
         self._detect(0.0)
@@ -720,9 +983,11 @@ class Simulator:
 
 
 def makespan(ins, policy, filter_=None, mode="agent",
-             wait_strategy="stay", verbose=False) -> Tuple[float, SimResult]:
+             wait_strategy="stay", verbose=False,
+             realloc_on_deplete=True) -> Tuple[float, SimResult]:
     """便捷入口。"""
     sim = Simulator(ins, policy, filter_=filter_, mode=mode,
-                    wait_strategy=wait_strategy, verbose=verbose)
+                    wait_strategy=wait_strategy, verbose=verbose,
+                    realloc_on_deplete=realloc_on_deplete)
     res = sim.run()
     return res.makespan, res

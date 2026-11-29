@@ -29,20 +29,31 @@ import gp_core as gp
 from gphh import GPHH, GPHHConfig
 
 INF = float("inf")
+# Q4 消融开关的模块级运行配置：main / run_seed 各设置一次，
+# eval_rule 与 mspan_vector 读它，避免改动所有调用点。
+REALLOC_ON_DEPLETE = 1
 
 
 def tl_of(ins):
-    return  INF
+    # 与 gphh.py:GPHH._time_limit 保持同一口径。GP 训练主循环一直用这个
+    # 有限时限，评估侧（基线 / fte_tb / mspan 候选向量）也必须用同一个值，
+    # 否则跨 dump 的 fte_tb 不可比、基线会因 INF*3 惩罚全变成 inf、
+    # 且 time_limit=INF 会让时钟熔断失效、发散实例空转到 max_steps。
+    return  3.0 * max(ins.t0) + 5000.0
 
 
 def eval_rule(policy, instances, filter_, mode, wait_strategy="stay"):
-    """返回（平均 makespan, 全部完成的实例数）。"""
+    """返回（平均 makespan, 全部完成的实例数）。
+
+    Q4 消融开关经模块级 REALLOC_ON_DEPLETE 传入。
+    """
     tot, ok = 0.0, 0
     for ins in instances:
         tl = tl_of(ins)
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
-                            wait_strategy=wait_strategy)
+                            wait_strategy=wait_strategy,
+                            realloc_on_deplete=bool(REALLOC_ON_DEPLETE))
             r = sim.run(time_limit=tl)
         except DeadlockError:
             tot += tl * 3.0
@@ -62,7 +73,8 @@ def mspan_vector(policy, instances, filter_, mode):
         tl = tl_of(ins)
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
-                            wait_strategy="stay")
+                            wait_strategy="stay",
+                            realloc_on_deplete=bool(REALLOC_ON_DEPLETE))
             r = sim.run(time_limit=tl)
         except DeadlockError:
             out.append(tl * 3.0)
@@ -114,11 +126,14 @@ def paired_t(a, b):
 
 def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
+    global REALLOC_ON_DEPLETE
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
-     parsimony, champ_top, dump_top, want_dump) = job
+     parsimony, champ_top, dump_top, want_dump, rod) = job
+    REALLOC_ON_DEPLETE = rod
     filter_ = FILTERS[filt_name]
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
-                     parsimony=parsimony, champ_top=champ_top)
+                     parsimony=parsimony, champ_top=champ_top,
+                     realloc_on_deplete=rod)
     g = GPHH(train, test=test, val=val, filter_=filter_, cfg=cfg)
     res = g.run(verbose=False)
 
@@ -169,6 +184,7 @@ def parse_src(src: str):
 
 
 def main():
+    global REALLOC_ON_DEPLETE
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="小规模冒烟测试")
     ap.add_argument("--seeds", type=int, default=1,
@@ -199,11 +215,17 @@ def main():
                     help="每个种子最多落盘多少个候选（按训练集适应度取前 N）")
     ap.add_argument("--pop", type=int, default=None)
     ap.add_argument("--gen", type=int, default=None)
-    ap.add_argument("--mode", default="agent", choices=["agent", "task"])
+    ap.add_argument("--mode", default="agent",
+                    choices=["agent", "task", "A", "B"],
+                    help="agent/task 为旧决策方式；A/B 为 v3 联盟重构方式")
+    ap.add_argument("--realloc-on-deplete", type=int, default=1,
+                    choices=[0, 1],
+                    help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
     ap.add_argument("--filter", default="feasible",
                     choices=["none", "feasible", "cluster+feasible"])
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
+    REALLOC_ON_DEPLETE = args.realloc_on_deplete
 
     quick = args.quick
     # 训练 / 测试默认**同分布、不同种子**，否则"泛化差距"里混入了分布偏移，
@@ -213,8 +235,8 @@ def main():
         te_m, te_n = (6, 40) if quick else (8, 80)
     else:
         te_m, te_n = tr_m, tr_n
-    pop = args.pop or (20 if quick else 40)
-    gen = args.gen or (10 if quick else 60)
+    pop = args.pop or (20 if quick else 200)
+    gen = args.gen or (10 if quick else 50)
 
     n_val = max(0, args.n_val)
     n_pool = args.n_train + args.n_test + n_val
@@ -239,9 +261,13 @@ def main():
     print(f"  训练实例 {len(train)} 个 (M={tr_m}, N={tr_n})，"
           f"验证实例 {len(val) if val else 0} 个，"
           f"测试实例 {len(test)} 个 (M={te_m}, N={te_n})")
-    print(f"  种群 {pop}，代数 {gen}，决策方式 "
-          f"{'方式一 智能体触发' if args.mode == 'agent' else '方式二 任务触发'}，"
-          f"过滤器 {args.filter}")
+    mode_name = {"agent": "方式一 智能体触发",
+                 "task": "方式二 任务触发",
+                 "A": "方式 A 串行优先级 + 全量重分配",
+                 "B": "方式 B 平行联盟"}[args.mode]
+    print(f"  种群 {pop}，代数 {gen}，决策方式 {mode_name}，"
+          f"过滤器 {args.filter}，"
+          f"DEPLETE 重排 {'开' if args.realloc_on_deplete else '关'}")
     print(f"  冠军选择 {'开启（验证集挑冠军）' if val else '关闭（直接取训练集最优）'}，"
           f"简约压力 parsimony = {args.parsimony}")
     if val and len(val) < 0.5 * len(train):
@@ -274,7 +300,8 @@ def main():
     print("-" * 78)
     jobs = [(args.seed + i, train, test, val, train + (val or []) + test,
              args.mode, args.filter, pop, gen, args.parsimony,
-             args.champ_top, args.dump_top, bool(args.dump))
+             args.champ_top, args.dump_top, bool(args.dump),
+             args.realloc_on_deplete)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -314,6 +341,7 @@ def main():
                      "pop": pop, "gen": gen, "mode": args.mode,
                      "filter": args.filter, "parsimony": args.parsimony,
                      "champ_top": args.champ_top, "seeds": args.seeds,
+                     "realloc_on_deplete": args.realloc_on_deplete,
                      "elapsed": el},
             "baselines": {k: {"train": v[0], "test": v[1]}
                           for k, v in baselines.items()},

@@ -25,8 +25,8 @@ import gp_core as gp
 
 @dataclass
 class GPHHConfig:
-    pop_size: int = 40
-    generations: int = 30
+    pop_size: int = 200
+    generations: int = 50
     tournament: int = 5
     cx_rate: float = 0.80          # 交叉率
     mut_rate: float = 0.15         # 变异率
@@ -40,6 +40,7 @@ class GPHHConfig:
     mode: str = "agent"            # "agent" 方式一 / "task" 方式二
     wait_strategy: str = "stay"
     seed: int = 0
+    realloc_on_deplete: int = 1    # Q4 消融：DEPLETE 撤离是否触发重分配
 
 
 @dataclass
@@ -91,7 +92,8 @@ class GPHH:
             try:
                 sim = Simulator(ins, policy, filter_=self.filter_,
                                 mode=self.cfg.mode,
-                                wait_strategy=self.cfg.wait_strategy)
+                                wait_strategy=self.cfg.wait_strategy,
+                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete))
                 res = sim.run(time_limit=tl)
             except DeadlockError:
                 total += tl * 3.0
