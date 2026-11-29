@@ -128,13 +128,19 @@ def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
     global REALLOC_ON_DEPLETE
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
-     parsimony, champ_top, dump_top, want_dump, rod) = job
+     parsimony, champ_top, dump_top, want_dump, rod,
+     arch, pop_task, pop_assign) = job
     REALLOC_ON_DEPLETE = rod
     filter_ = FILTERS[filt_name]
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
                      parsimony=parsimony, champ_top=champ_top,
-                     realloc_on_deplete=rod)
+                     realloc_on_deplete=rod, arch=arch,
+                     pop_task=pop_task, pop_assign=pop_assign)
     g = GPHH(train, test=test, val=val, filter_=filter_, cfg=cfg)
+    if arch == "dual":
+        res = g.run_dual(verbose=False)
+        return _pack_dual(sd, res, train, test, val, allins, filter_,
+                          mode, want_dump, dump_top)
     res = g.run(verbose=False)
 
     # 逐实例 makespan 向量：落盘后可在**不重新进化**的前提下离线复算任意
@@ -169,6 +175,64 @@ def run_seed(job):
         "hist": [(h["gen"], h["best"], h["mean"], h["worst"], h["so_far"])
                  for h in res.history],
         "simp_infix": gp.to_infix(gp.simplify(res.best_tree)),
+        "cands": cands,
+    }
+
+
+def make_sim_policy(src_p, src_a=None):
+    """由源码还原仿真器可用的 policy：单树或双树 (h_P, h_A) 对。"""
+    if src_a is None:
+        return gp.make_policy(parse_src(src_p))
+    return (gp.make_policy(parse_src(src_p), scope="task"),
+            gp.make_policy(parse_src(src_a), scope="pair"))
+
+
+def _pack_dual(sd, res, train, test, val, allins, filter_, mode,
+               want_dump, dump_top):
+    """把 run_dual 的结果打包成与单树同构的 run 记录（字段加 _p/_a 后缀）。"""
+    cands = []
+    if want_dump:
+        for pa in res.champ_pool[:dump_top]:
+            pol = (gp.make_policy(pa[0], scope="task"),
+                   gp.make_policy(pa[1], scope="pair"))
+            vec = mspan_vector(pol, allins, filter_, mode)
+            cands.append({"src_p": gp.to_source(pa[0]),
+                          "src_a": gp.to_source(pa[1]),
+                          "infix_p": gp.to_infix(pa[0]),
+                          "infix_a": gp.to_infix(pa[1]),
+                          "depth": gp.depth(pa[0]) + gp.depth(pa[1]),
+                          "size": gp.size(pa[0]) + gp.size(pa[1]),
+                          "mspan": vec})
+
+    fte_tb, okte_tb = (None, None)
+    if val:
+        pol_tb = (gp.make_policy(res.train_best_tree[0], scope="task"),
+                  gp.make_policy(res.train_best_tree[1], scope="pair"))
+        fte_tb, okte_tb = eval_rule(pol_tb, test, filter_, mode)
+    pol_best = (gp.make_policy(res.best_tree[0], scope="task"),
+                gp.make_policy(res.best_tree[1], scope="pair"))
+    _, ok_tr = eval_rule(pol_best, train, filter_, mode)
+    _, ok_te = eval_rule(pol_best, test, filter_, mode)
+    return {
+        "seed": sd,
+        "best_src_p": gp.to_source(res.best_tree[0]),
+        "best_src_a": gp.to_source(res.best_tree[1]),
+        "best_infix_p": gp.to_infix(res.best_tree[0]),
+        "best_infix_a": gp.to_infix(res.best_tree[1]),
+        "best_fit": res.best_fitness,
+        "train_best": res.train_best,
+        "train_best_src_p": gp.to_source(res.train_best_tree[0]),
+        "train_best_src_a": gp.to_source(res.train_best_tree[1]),
+        "val_fit": res.val_fitness,
+        "test_fit": res.test_fitness,
+        "n_champ_cand": res.n_champ_cand,
+        "n_cand_all": res.n_cand_all,
+        "fte_tb": fte_tb,
+        "n_eval": res.n_eval,
+        "hist": [(h["gen"], h["best"], h["mean"], h["worst"], h["so_far"])
+                 for h in res.history],
+        "simp_infix_p": gp.to_infix(gp.simplify(res.best_tree[0])),
+        "simp_infix_a": gp.to_infix(gp.simplify(res.best_tree[1])),
         "cands": cands,
     }
 
@@ -218,6 +282,12 @@ def main():
     ap.add_argument("--mode", default="agent",
                     choices=["agent", "task", "A", "B"],
                     help="agent/task 为旧决策方式；A/B 为 v3 联盟重构方式")
+    ap.add_argument("--arch", default="single", choices=["single", "dual"],
+                    help="dual = 双树协同进化（树P排任务+树A分联盟），仅 mode A")
+    ap.add_argument("--pop-task", type=int, default=None,
+                    help="双树：任务优先级子群规模（默认 100，quick 10）")
+    ap.add_argument("--pop-assign", type=int, default=None,
+                    help="双树：联盟分配子群规模（默认 100，quick 10）")
     ap.add_argument("--realloc-on-deplete", type=int, default=1,
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
@@ -237,6 +307,12 @@ def main():
         te_m, te_n = tr_m, tr_n
     pop = args.pop or (20 if quick else 200)
     gen = args.gen or (10 if quick else 50)
+    # 双树仅支持方式 A（用户拍板 2026-11-29：B 保持单树作对照）
+    if args.arch == "dual" and args.mode != "A":
+        print(f"  ⚠ --arch dual 只支持 mode A，已把 --mode {args.mode} 改为 A")
+        args.mode = "A"
+    pop_task = args.pop_task or (10 if quick else 100)
+    pop_assign = args.pop_assign or (10 if quick else 100)
 
     n_val = max(0, args.n_val)
     n_pool = args.n_train + args.n_test + n_val
@@ -265,7 +341,9 @@ def main():
                  "task": "方式二 任务触发",
                  "A": "方式 A 串行优先级 + 全量重分配",
                  "B": "方式 B 平行联盟"}[args.mode]
-    print(f"  种群 {pop}，代数 {gen}，决策方式 {mode_name}，"
+    arch_name = (f"双树协同进化 P{pop_task}+A{pop_assign}"
+                 if args.arch == "dual" else "单树")
+    print(f"  种群 {pop}，代数 {gen}，决策方式 {mode_name}，架构 {arch_name}，"
           f"过滤器 {args.filter}，"
           f"DEPLETE 重排 {'开' if args.realloc_on_deplete else '关'}")
     print(f"  冠军选择 {'开启（验证集挑冠军）' if val else '关闭（直接取训练集最优）'}，"
@@ -301,7 +379,8 @@ def main():
     jobs = [(args.seed + i, train, test, val, train + (val or []) + test,
              args.mode, args.filter, pop, gen, args.parsimony,
              args.champ_top, args.dump_top, bool(args.dump),
-             args.realloc_on_deplete)
+             args.realloc_on_deplete,
+             args.arch, pop_task, pop_assign)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -339,6 +418,9 @@ def main():
         rec = {
             "meta": {"n_train": ntr, "n_val": nv, "n_test": len(test),
                      "pop": pop, "gen": gen, "mode": args.mode,
+                     "arch": args.arch,
+                     "pop_task": pop_task if args.arch == "dual" else None,
+                     "pop_assign": pop_assign if args.arch == "dual" else None,
                      "filter": args.filter, "parsimony": args.parsimony,
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
@@ -434,16 +516,28 @@ def main():
     if pick["test_fit"] is not None:
         print(f"  本个体测试集 makespan : {pick['test_fit']:.1f}")
     print()
-    print("  进化出的规则 RCS（分值越大越优先）：")
-    print(f"    {pick['best_infix']}")
-    if pick["simp_infix"] != pick["best_infix"]:
-        print(f"  代数化简后：{pick['simp_infix']}")
+    if args.arch == "dual":
+        print("  进化出的双树规则（分值越大越优先）：")
+        print(f"    树 P（任务优先级）: {pick['best_infix_p']}")
+        print(f"    树 A（联盟分配）  : {pick['best_infix_a']}")
+        if pick["simp_infix_p"] != pick["best_infix_p"]:
+            print(f"    树 P 化简后: {pick['simp_infix_p']}")
+        if pick["simp_infix_a"] != pick["best_infix_a"]:
+            print(f"    树 A 化简后: {pick['simp_infix_a']}")
+    else:
+        print("  进化出的规则 RCS（分值越大越优先）：")
+        print(f"    {pick['best_infix']}")
+        if pick["simp_infix"] != pick["best_infix"]:
+            print(f"  代数化简后：{pick['simp_infix']}")
 
     # 与基线对照
     print()
     print(f"  {'规则':<28}{'训练集':>14}{'测试集':>14}{'相对最佳基线':>14}")
     print("  " + "-" * 70)
-    policy = gp.make_policy(parse_src(pick["best_src"]))
+    if args.arch == "dual":
+        policy = make_sim_policy(pick["best_src_p"], pick["best_src_a"])
+    else:
+        policy = gp.make_policy(parse_src(pick["best_src"]))
     ftr_e, oktr = eval_rule(policy, train, filter_, args.mode)
     fte_e, okte = eval_rule(policy, test, filter_, args.mode)
     print(f"  {'★ GP 进化规则':<28}{ftr_e:>14.1f}{fte_e:>14.1f}"

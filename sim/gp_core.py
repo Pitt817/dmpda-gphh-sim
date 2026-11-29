@@ -132,6 +132,54 @@ def _t_nidle(sim, k, j, t):
     return float(sim.n_idle_fast())
 
 
+def _t_ontask(sim, k, j, t):
+    """k 当前目标就是 j 则为 1（让 GP 可学出"留守奖励"，抑制无谓改派）。
+
+    rob_task[k] 在 TRAVEL/WORK 下均为当前目标火点，IDLE/BACK/FILLING 为 -1，
+    已核实 _on_arrive / _redispatch / _release 的赋值语义。
+    """
+    return 1.0 if sim.rob_task[k] == j else 0.0
+
+
+def _t_busy(sim, k, j, t):
+    """k 正服役于**别的**任务则为 1（改派它是有代价的）。"""
+    cur = sim.rob_task[k]
+    # TRAVEL=1, WORK=2（dmpda_sim 的状态码；gp_core 不 import 仿真器）
+    return 1.0 if (cur >= 0 and cur != j and sim.rob_state[k] in (1, 2)) else 0.0
+
+
+def _t_aband(sim, k, j, t):
+    """k 当前任务的剩余火势 q_{j'}(t)：抽走它意味着放弃这些已压制的火势。"""
+    cur = sim.rob_task[k]
+    if cur < 0 or cur == j:
+        return 0.0
+    return sim.current_demand(cur, t)
+
+
+def _t_lose(sim, k, j, t):
+    """抽走 k 后原联盟 U-u_k <= γ_{j'} 则为 1（反弹风险标志）。
+
+    这是 idx13 灾难实例（改派对调、反弹 306 次）缺失的关键信息：
+    把"抽走这个人原火点会回弹"直接变成 GP 可见的特征。
+    projected_power 含在途者：k 在途时其 u_k 本就算在内，减去即移除。
+    """
+    cur = sim.rob_task[k]
+    if cur < 0 or cur == j:
+        return 0.0
+    return 1.0 if sim.projected_power(cur) - sim.ins.u[k] <= sim.ins.gamma[cur] + 1e-12 else 0.0
+
+
+def _t_prog(sim, k, j, t):
+    """k 在当前任务上已投入的时长（沉没成本），空闲或为 j 本身时为 0。
+
+    rob_last_t[k] 在改派/抵达时更新：WORK 状态下即本次作业时长，
+    TRAVEL 状态下即出发以来的行驶时长。
+    """
+    if sim.rob_task[k] < 0 or sim.rob_task[k] == j:
+        return 0.0
+    return max(0.0, t - sim.rob_last_t[k])
+
+
 def _t_one(sim, k, j, t):
     return 1.0
 
@@ -157,10 +205,22 @@ TERMINALS = {
     "gap":   (_t_gap,   "γ_j − U(C_j)，>0 压不住"),
     "nun":   (_t_nun,   "|T^{un}(t)|"),
     "nidle": (_t_nidle, "待命智能体数"),
+    # ---- 双树方案（2026-11-29）新增：改派代价终端，仅树 A 使用 ----
+    "ontask": (_t_ontask, "k 当前目标就是 j 则为 1"),
+    "busy":   (_t_busy,   "k 正服役于别的任务则为 1"),
+    "aband":  (_t_aband,  "k 当前任务的剩余火势（放弃代价）"),
+    "lose":   (_t_lose,   "抽走 k 后原联盟压不住则为 1（反弹风险）"),
+    "prog":   (_t_prog,   "k 在当前任务上已投入的时长"),
     "one":   (_t_one,   "常量 1"),
     "zero":  (_t_zero,  "常量 0"),
 }
 TERM_NAMES = list(TERMINALS)
+
+# 双树架构的终端集划分：
+#   树 P（任务优先级，签名 (j,t)）只用任务级终端，不含任何 k 相关量；
+#   树 A（联盟分配，签名 (k,j,t)）用全部终端。
+TASK_TERM_NAMES = ["q", "gamma", "age", "csz", "gap", "nun", "nidle",
+                   "one", "zero"]
 
 # 编译 lambda 时用到的形参顺序
 ARGS = ", ".join(TERM_NAMES)
@@ -173,26 +233,28 @@ def is_terminal(node: Tree) -> bool:
 # --------------------------------------------------------------------------- #
 # 树生成（ramped half-and-half）
 # --------------------------------------------------------------------------- #
-def rand_tree(rng: random.Random, max_depth: int, full: bool = False) -> Tree:
+def rand_tree(rng: random.Random, max_depth: int, full: bool = False,
+              term_names: List[str] = None) -> Tree:
     """随机生成一棵树。full=True 时除叶层外全用函数（满树）。"""
+    names = term_names or TERM_NAMES
     if max_depth <= 0:
-        return (rng.choice(TERM_NAMES),)
+        return (rng.choice(names),)
     if not full and rng.random() < 0.35:
-        return (rng.choice(TERM_NAMES),)          # grow：提前收叶
+        return (rng.choice(names),)               # grow：提前收叶
     op = rng.choice(FUNC_NAMES)
-    return (op, rand_tree(rng, max_depth - 1, full),
-            rand_tree(rng, max_depth - 1, full))
+    return (op, rand_tree(rng, max_depth - 1, full, names),
+            rand_tree(rng, max_depth - 1, full, names))
 
 
 def ramped_population(rng: random.Random, n: int, min_d: int = 2,
-                      max_d: int = 5) -> List[Tree]:
+                      max_d: int = 5, term_names: List[str] = None) -> List[Tree]:
     """Ramped half-and-half 初始种群。"""
     depths = list(range(min_d, max_d + 1))
     pop = []
     for i in range(n):
         d = depths[i % len(depths)]
         full = (i % 2 == 0)                      # 一半满树、一半 grow
-        pop.append(rand_tree(rng, d, full))
+        pop.append(rand_tree(rng, d, full, term_names))
     return pop
 
 
@@ -244,11 +306,13 @@ def crossover(rng: random.Random, t1: Tree, t2: Tree,
     return c1, c2
 
 
-def mutate(rng: random.Random, t: Tree, max_sub_depth: int = 3) -> Tree:
+def mutate(rng: random.Random, t: Tree, max_sub_depth: int = 3,
+           term_names: List[str] = None) -> Tree:
     """子树变异：随机节点替换为新随机子树。"""
     paths = list(all_paths(t))
     p = rng.choice(paths)
-    return replace_sub(t, p, rand_tree(rng, max_sub_depth, full=False))
+    return replace_sub(t, p, rand_tree(rng, max_sub_depth, full=False,
+                                       term_names=term_names))
 
 
 # --------------------------------------------------------------------------- #
@@ -272,19 +336,22 @@ def to_infix(node: Tree) -> str:
     return f"{op}({to_infix(node[1])}, {to_infix(node[2])})"
 
 
-def compile_tree(node: Tree) -> Callable:
-    """编译成 lambda(12 个终端值) -> 分数。"""
-    src = f"lambda {ARGS}: {to_source(node)}"
+def compile_tree(node: Tree, term_names: List[str] = None) -> Callable:
+    """编译成 lambda(len(term_names) 个终端值) -> 分数。"""
+    names = term_names or TERM_NAMES
+    src = f"lambda {', '.join(names)}: {to_source(node)}"
     return eval(src, {"add": add, "sub": sub, "mul": mul, "pdiv": pdiv,
                       "max": max, "min": min})
 
 
-def scores_of(compiled: Callable, sim, k: int, j: int, t: float) -> float:
-    """按 TERM_NAMES 顺序取全部终端值并调用编译好的函数。
+def scores_of(compiled: Callable, sim, k: int, j: int, t: float,
+              term_names: List[str] = None) -> float:
+    """按 term_names 顺序取全部终端值并调用编译好的函数。
 
     按名字遍历而非硬编码位置，增删终端时不会错位。
     """
-    v = compiled(*[TERMINALS[name][0](sim, k, j, t) for name in TERM_NAMES])
+    names = term_names or TERM_NAMES
+    v = compiled(*[TERMINALS[name][0](sim, k, j, t) for name in names])
     if v != v:                      # NaN
         return -1e18
     if v > 1e18:
@@ -362,8 +429,25 @@ def _simplify_once(node: Tree) -> Tree:
     return (op, a, b)
 
 
-def make_policy(tree: Tree) -> Callable:
-    """把 GP 树包装成仿真器需要的 policy： (sim, rob, task, t) -> float。"""
+def make_policy(tree: Tree, scope: str = "pair") -> Callable:
+    """把 GP 树包装成仿真器需要的 policy。
+
+    scope="pair"（默认）：(sim, rob, task, t) -> float，用全部 18 个终端，
+        即单树 RCS 与双树中的树 A（联盟分配树）。
+    scope="task"：（双树中的树 P，任务优先级树）
+        (sim, task, t) -> float，只用 TASK_TERM_NAMES 任务级终端；
+        终端函数签名仍是 (sim,k,j,t)，此处 k 传 -1（任务级终端不读 k）。
+    """
+    if scope == "task":
+        fn = compile_tree(tree, TASK_TERM_NAMES)
+
+        def policy_task(sim, task, t):
+            return scores_of(fn, sim, -1, task, t, TASK_TERM_NAMES)
+
+        policy_task.tree = tree
+        policy_task.source = to_infix(tree)
+        return policy_task
+
     fn = compile_tree(tree)
 
     def policy(sim, rob, task, t):

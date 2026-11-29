@@ -41,6 +41,10 @@ class GPHHConfig:
     wait_strategy: str = "stay"
     seed: int = 0
     realloc_on_deplete: int = 1    # Q4 消融：DEPLETE 撤离是否触发重分配
+    # ---- 双树协同进化（2026-11-29 方案，仅 mode A）----
+    arch: str = "single"           # "single" 单树 / "dual" 双树 CCGA
+    pop_task: int = 100            # 双树：树 P（任务优先级）子群规模
+    pop_assign: int = 100          # 双树：树 A（联盟分配）子群规模
 
 
 @dataclass
@@ -103,6 +107,154 @@ class GPHH:
         self.n_eval += 1
         self._cache[key] = fit
         return fit
+
+    # ------------------------------------------------------------------ #
+    # 双树协同进化（2026-11-29 方案，仅 mode A）
+    # ------------------------------------------------------------------ #
+    def evaluate_pair(self, ptree: tuple, atree: tuple, instances=None) -> float:
+        """双树协作适应度：树对 (h_P, h_A) 在实例集上的平均 makespan。
+
+        口径与 evaluate 完全一致（同一 _time_limit、同一未完成惩罚），
+        缓存键为树对，与单树缓存互不串用。
+        """
+        instances = instances if instances is not None else self.train
+        key = (ptree, atree, tuple(id(x) for x in instances))
+        if key in self._cache:
+            return self._cache[key]
+        polP = gp.make_policy(ptree, scope="task")
+        polA = gp.make_policy(atree, scope="pair")
+        total = 0.0
+        for ins in instances:
+            tl = self._time_limit(ins)
+            try:
+                sim = Simulator(ins, (polP, polA), filter_=self.filter_,
+                                mode="A", wait_strategy=self.cfg.wait_strategy,
+                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete))
+                res = sim.run(time_limit=tl)
+            except DeadlockError:
+                total += tl * 3.0
+                continue
+            total += res.makespan if res.completed_all else tl * 3.0
+        fit = total / len(instances)
+        self.n_eval += 1
+        self._cache[key] = fit
+        return fit
+
+    def _breed(self, pop: List[tuple], fits: List[float],
+               term_names=None) -> List[tuple]:
+        """一个子群的繁殖（与 run() 主循环同一组算子，逐行对应）。"""
+        cfg = self.cfg
+        sel = self._selection_fit(fits, pop)
+        order = sorted(range(len(pop)), key=lambda i: sel[i])
+        new_pop = [pop[i] for i in order[:cfg.elite]]
+        while len(new_pop) < len(pop):
+            r = self.rng.random()
+            if r < cfg.cx_rate:
+                p1 = self._tournament(pop, sel)
+                p2 = self._tournament(pop, sel)
+                c1, c2 = gp.crossover(self.rng, p1, p2, cfg.max_depth)
+                for c in (c1, c2):
+                    if len(new_pop) < len(pop) and self._valid(c):
+                        new_pop.append(c)
+            elif r < cfg.cx_rate + cfg.mut_rate:
+                p = self._tournament(pop, sel)
+                m = gp.mutate(self.rng, p, term_names=term_names)
+                if self._valid(m):
+                    new_pop.append(m)
+            else:
+                new_pop.append(self._tournament(pop, sel))
+        return new_pop[:len(pop)]
+
+    def run_dual(self, verbose: bool = True) -> GPHHResult:
+        """双树协同进化（CCGA, Potter & De Jong 1994）。
+
+        树 P（任务优先级，任务级终端）与树 A（联盟分配，全终端含改派代价）
+        分属两个子群，各自独立执行与单树完全相同的初始化与遗传算子。
+        协作适应度：评 P 群时搭档取 A 群代表（best-of-generation，第 0 代
+        随机），更新 P 代表后再评 A 群。每代评估预算 pop_task + pop_assign
+        = 200，与单树 pop_size=200 相同——这是与单树实验对照的公平性基础。
+        返回的 best_tree / train_best_tree / champ_pool 元素均为 (P, A) 树对。
+        """
+        cfg = self.cfg
+        t_start = time.time()
+        rng = self.rng
+        popP = gp.ramped_population(rng, cfg.pop_task, cfg.init_min_depth,
+                                    cfg.init_max_depth, gp.TASK_TERM_NAMES)
+        popA = gp.ramped_population(rng, cfg.pop_assign, cfg.init_min_depth,
+                                    cfg.init_max_depth)
+        repP = popP[rng.randrange(len(popP))]
+        repA = popA[rng.randrange(len(popA))]
+        best_pair, best_fit = None, float("inf")
+        history = []
+
+        for gen in range(cfg.generations):
+            # --- P 群：以 A 群代表为搭档 ---
+            fitsP = [self.evaluate_pair(p, repA) for p in popP]
+            iP = min(range(len(popP)), key=lambda i: fitsP[i])
+            pairP, fitP = (popP[iP], repA), fitsP[iP]
+            repP = popP[iP]
+            # --- A 群：以新 P 代表为搭档 ---
+            fitsA = [self.evaluate_pair(repP, a) for a in popA]
+            iA = min(range(len(popA)), key=lambda i: fitsA[i])
+            pairA, fitA = (repP, popA[iA]), fitsA[iA]
+            repA = popA[iA]
+
+            cand_pair, gen_best = (pairP, fitP) if fitP <= fitA else (pairA, fitA)
+            if gen_best < best_fit:
+                best_pair, best_fit = cand_pair, gen_best
+            history.append({
+                "gen": gen + 1, "best": gen_best,
+                "mean": (sum(fitsP) + sum(fitsA)) / (len(fitsP) + len(fitsA)),
+                "worst": max(max(fitsP), max(fitsA)),
+                "so_far": best_fit, "best_pair": cand_pair,
+            })
+            if verbose:
+                print(f"  gen {gen+1:3d}  最优 {gen_best:10.1f}  "
+                      f"P优 {fitP:10.1f}  A优 {fitA:10.1f}  "
+                      f"历史最优 {best_fit:10.1f}")
+
+            popP = self._breed(popP, fitsP, gp.TASK_TERM_NAMES)
+            popA = self._breed(popA, fitsA)
+
+        # ------------------------------------------------------------ #
+        # 冠军对选择：与单树同一口径（验证集挑冠军，train_best 作对照）
+        # 候选 = 全程最优对 + 历代最优对 + 末代代表对。
+        # ------------------------------------------------------------ #
+        champ = best_pair
+        champ_val = None
+        n_cand = 0
+        train_best = best_fit
+        pool_cand = [best_pair]
+        if self.val:
+            cand = ([best_pair] + [h["best_pair"] for h in history]
+                    + [(repP, repA)])
+            uniq = {}
+            for pa in cand:
+                k = (gp.to_source(pa[0]), gp.to_source(pa[1]))
+                if k not in uniq:
+                    uniq[k] = pa
+            cand = list(uniq.values())
+            cand.sort(key=lambda pa: self.evaluate_pair(pa[0], pa[1], self.train))
+            pool_cand = list(cand)
+            if self.cfg.champ_top and len(cand) > self.cfg.champ_top:
+                cand = cand[:self.cfg.champ_top]
+            n_cand = len(cand)
+            champ = min(cand, key=lambda pa: self.evaluate_pair(pa[0], pa[1], self.val))
+            champ_val = self.evaluate_pair(champ[0], champ[1], self.val)
+
+        fit_train = self.evaluate_pair(champ[0], champ[1], self.train)
+        res = GPHHResult(best_tree=champ, best_fitness=fit_train,
+                         history=[{k: v for k, v in h.items() if k != "best_pair"}
+                                  for h in history],
+                         n_eval=self.n_eval, elapsed=time.time() - t_start,
+                         val_fitness=champ_val, n_champ_cand=n_cand)
+        res.n_cand_all = len(pool_cand)
+        res.train_best = train_best
+        res.train_best_tree = best_pair
+        res.champ_pool = pool_cand
+        if self.test:
+            res.test_fitness = self.evaluate_pair(champ[0], champ[1], self.test)
+        return res
 
     # ------------------------------------------------------------------ #
     # 选择

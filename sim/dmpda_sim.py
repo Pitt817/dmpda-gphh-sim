@@ -147,7 +147,18 @@ class Simulator:
                  wait_strategy: str = "stay", phi: int = 10,
                  realloc_on_deplete: bool = True):
         self.ins = ins
-        self.policy = policy
+        # 双树架构（2026-11-29 方案，仅 mode A）：policy 可传 (h_P, h_A) 对。
+        # h_P(sim, j, t) 负责任务优先级排序；h_A(sim, k, j, t) 负责联盟吸纳。
+        # 单树路径 policy 仍为 (sim, k, j, t) -> float，一行不动。
+        self.dual = isinstance(policy, (tuple, list)) and len(policy) == 2
+        if self.dual:
+            if mode != "A":
+                raise ValueError("双树策略只支持 mode 'A'（用户拍板：B 保持单树）")
+            self.policy_p, self.policy_a = policy
+            self.policy = policy[1]      # 配对打分走树 A（_compute_scores 用）
+        else:
+            self.policy_p = self.policy_a = None
+            self.policy = policy
         self.filter_ = filter_
         self.mode = mode
         self.verbose = verbose
@@ -474,13 +485,18 @@ class Simulator:
         return sc
 
     def _build_A(self, T, K, t, sc):
-        """方式 A：任务按 max_k RCS 降序，逐个按 RCS 降序吸纳成员至 U>γ。
+        """方式 A：任务按优先级降序，逐个按 RCS 降序吸纳成员至 U>γ。
 
-        任务优先级聚合取 max（与既有方式二一致，保证结果可比）；
+        单树：任务优先级 = max_k sc(k,j)（与既有方式二一致，保证结果可比）。
+        双树：任务优先级由树 P 独立给出 h_P(sim,j,t)，吸纳顺序仍由树 A
+        的 sc 决定——两职责解耦，GP 可分别学"哪个火点更急"与"谁去合适"。
         U(C_j) > γ_j 为硬可行性下界（Q3），「先吸纳谁」全由 RCS 决定。
         """
         u, g = self.ins.u, self.ins.gamma
-        order = sorted(T, key=lambda j: (-max(sc[(k, j)] for k in K), j))
+        if self.dual:
+            order = sorted(T, key=lambda j: (-self.policy_p(self, j, t), j))
+        else:
+            order = sorted(T, key=lambda j: (-max(sc[(k, j)] for k in K), j))
         pool = set(K)
         assign = {k: -1 for k in K}
         for j in order:

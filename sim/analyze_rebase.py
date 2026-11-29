@@ -52,6 +52,7 @@ DEFAULT_DUMPS = [
     ("重基线 200/50", os.path.join(ART, "champ_dump_rebase_agent.json")),
     ("方式 A 200/50", os.path.join(ART, "champ_dump_A.json")),
     ("方式 B 200/50", os.path.join(ART, "champ_dump_B.json")),
+    ("双树 A 100+100", os.path.join(ART, "champ_dump_dualA.json")),
 ]
 
 
@@ -131,8 +132,12 @@ def recompute(path):
     test = build_test(meta)
     vals, oks, seeds = [], [], []
     for r in d["runs"]:
-        tree = parse_src(r["train_best_src"])
-        pol = gp.make_policy(tree)
+        if "train_best_src_p" in r:      # 双树 dump（arch=dual）
+            pol = (gp.make_policy(parse_src(r["train_best_src_p"]), scope="task"),
+                   gp.make_policy(parse_src(r["train_best_src_a"]), scope="pair"))
+        else:
+            tree = parse_src(r["train_best_src"])
+            pol = gp.make_policy(tree)
         tot, ok = 0.0, 0
         for ins in test:
             tl = finite_tl(ins)
@@ -247,6 +252,16 @@ def main():
                        % (nm, nm), old, x)
         else:
             print("  [跳过] 方式 %s：实验尚未完成（dump 未生成）\n" % nm)
+
+    # ---- 双树对照（2026-11-29 方案）：唯一变量 = 单树 vs 双树+新终端 ----
+    dual = recs.get("双树 A 100+100")
+    if a and dual:
+        show_layer("④ 双树边际价值：单树 A 200/50 -> 双树 A 100+100"
+                   "（每代评估预算相同）", a, dual)
+    elif dual and reb:
+        show_layer("④ 双树 vs 重基线 200/50 agent", reb, dual)
+    else:
+        print("  [跳过] ④ 双树：实验尚未完成（dump 未生成）\n")
 
 
 if __name__ == "__main__":
