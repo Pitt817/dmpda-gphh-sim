@@ -42,9 +42,13 @@ class GPHHConfig:
     seed: int = 0
     realloc_on_deplete: int = 1    # Q4 消融：DEPLETE 撤离是否触发重分配
     # ---- 双树协同进化（2026-11-29 方案，仅 mode A）----
-    arch: str = "single"           # "single" 单树 / "dual" 双树 CCGA
+    arch: str = "single"           # "single" 单树 / "dual" 双树 CCGA / "cogp" CoGP
     pop_task: int = 100            # 双树：树 P（任务优先级）子群规模
     pop_assign: int = 100          # 双树：树 A（联盟分配）子群规模
+    # ---- CoGP（Yu 2025）：父本选择算子 ----
+    # "tournament" 沿用既有锦标赛；"lexicase" 按随机排列的逐实例表现过滤。
+    # 论文用 Lexicase，这里做成开关以便与之前的双树结果做受控对比。
+    selection: str = "tournament"
 
 
 @dataclass
@@ -75,6 +79,7 @@ class GPHH:
         self.rng = random.Random(self.cfg.seed)
         self.n_eval = 0
         self._cache = {}
+        self._vec_cache = {}     # 逐实例适应度向量（Lexicase 用），键同 _cache
 
     # ------------------------------------------------------------------ #
     # 适应度
@@ -139,6 +144,185 @@ class GPHH:
         self.n_eval += 1
         self._cache[key] = fit
         return fit
+
+    def _case_values(self, sim_run) -> float:
+        return sim_run.makespan if sim_run.completed_all else float("inf")
+
+    def evaluate_pair_vec(self, ptree: tuple, atree: tuple,
+                          instances=None, arch: str = "cogp") -> List[float]:
+        """逐实例适应度向量；CoGP 的 Lexicase 按此向量选父本。
+
+        与 evaluate_pair 共用 n_eval 计数（同一次评估只算一次），
+        但分值口径一致（同一 _time_limit、同一未完成惩罚），缓存独立。
+        """
+        instances = instances if instances is not None else self.train
+        key = (ptree, atree, tuple(id(x) for x in instances), arch)
+        if key in self._vec_cache:
+            return self._vec_cache[key]
+        if arch == "cogp":
+            polT = gp.make_policy(ptree, scope="task")
+            polA = gp.make_policy(atree, scope="agent")
+        else:
+            polP = gp.make_policy(ptree, scope="task")
+            polA = gp.make_policy(atree, scope="pair")
+            polT = polP
+        vec = []
+        for ins in instances:
+            tl = self._time_limit(ins)
+            policy = (polT, polA)
+            try:
+                sim = Simulator(ins, policy, filter_=self.filter_,
+                                mode="A", wait_strategy=self.cfg.wait_strategy,
+                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
+                                arch=arch)
+                res = sim.run(time_limit=tl)
+                val = res.makespan if res.completed_all else tl * 3.0
+            except DeadlockError:
+                val = tl * 3.0
+            vec.append(val)
+        self.n_eval += 1
+        self._vec_cache[key] = vec
+        return vec
+
+    def _lexicase(self, pop: List[tuple], vecs: List[List[float]]) -> tuple:
+        """Lexicase 父本选择：随机排列训练实例，逐个 case 过滤到单一个体。
+
+        标准做法（Yu 2025 Algorithm 1）：每轮打乱 case 顺序，在当前池内
+        保留该 case 上最优（最小 makespan）的个体；池缩到 1 或 case 用完即止。
+        平局全部保留（不引入 epsilon，保持确定性可复现）。
+        """
+        n = len(pop)
+        if n == 1:
+            return pop[0]
+        ncase = len(vecs[0]) if vecs else 0
+        order = list(range(ncase))
+        self.rng.shuffle(order)
+        survivors = list(range(n))
+        for c in order:
+            if len(survivors) == 1:
+                break
+            best = min(vecs[i][c] for i in survivors)
+            survivors = [i for i in survivors if vecs[i][c] <= best + 1e-9]
+        return pop[survivors[0]]
+
+    def _breed_pair(self, pop: List[tuple], vecs: List[List[float]],
+                    term_names=None) -> List[tuple]:
+        """树对的繁殖：支持 tournament / lexicase 两种父本选择。"""
+        cfg = self.cfg
+        if cfg.selection == "lexicase":
+            pick = lambda: self._lexicase(pop, vecs)
+        else:
+            fits = [sum(v) / len(v) for v in vecs]
+            pick = lambda: self._tournament(pop, fits)
+        order = sorted(range(len(pop)), key=lambda i: sum(vecs[i]))
+        new_pop = [pop[i] for i in order[:cfg.elite]]
+        while len(new_pop) < len(pop):
+            r = self.rng.random()
+            if r < cfg.cx_rate:
+                p1 = pick()
+                p2 = pick()
+                c1, c2 = gp.crossover(self.rng, p1, p2, cfg.max_depth)
+                for c in (c1, c2):
+                    if len(new_pop) < len(pop) and self._valid(c):
+                        new_pop.append(c)
+            elif r < cfg.cx_rate + cfg.mut_rate:
+                m = gp.mutate(self.rng, pick(), term_names=term_names)
+                if self._valid(m):
+                    new_pop.append(m)
+            else:
+                new_pop.append(pick())
+        return new_pop[:len(pop)]
+
+    def run_cogp(self, verbose: bool = True) -> GPHHResult:
+        """CoGP（Yu 2025 FITEE）：TPH 任务优先级树 + ASH 智能体选择树协同进化。
+
+        与双树 CCGA 同构：两个子群、best-of-generation 代表、每代评估预算
+        pop_task + pop_assign = 200（与单树 pop=200 同预算）；不同点：
+          1. ASH 只接收智能体级终端（AGENT_TERM_NAMES），不依赖候选火点；
+          2. 父本选择默认为 Lexicase（--selection lexicase），按逐实例表现过滤；
+          3. 仿真器 arch="cogp"，低层模板保持 U>γ 硬下界与全量重排触发。
+        """
+        cfg = self.cfg
+        t_start = time.time()
+        rng = self.rng
+        popT = gp.ramped_population(rng, cfg.pop_task, cfg.init_min_depth,
+                                    cfg.init_max_depth, gp.TASK_TERM_NAMES)
+        popA = gp.ramped_population(rng, cfg.pop_assign, cfg.init_min_depth,
+                                    cfg.init_max_depth, gp.AGENT_TERM_NAMES)
+        repT = popT[rng.randrange(len(popT))]
+        repA = popA[rng.randrange(len(popA))]
+        best_pair, best_fit = None, float("inf")
+        history = []
+
+        for gen in range(cfg.generations):
+            # TPH 群：以当前 ASH 代表为搭档
+            vecsT = [self.evaluate_pair_vec(t, repA) for t in popT]
+            fitsT = [sum(v) / len(v) for v in vecsT]
+            iT = min(range(len(popT)), key=lambda i: fitsT[i])
+            repT = popT[iT]
+            pairT, fitT = (popT[iT], repA), fitsT[iT]
+            # ASH 群：以新 TPH 代表为搭档
+            vecsA = [self.evaluate_pair_vec(repT, a) for a in popA]
+            fitsA = [sum(v) / len(v) for v in vecsA]
+            iA = min(range(len(popA)), key=lambda i: fitsA[i])
+            repA = popA[iA]
+            pairA, fitA = (repT, popA[iA]), fitsA[iA]
+
+            cand_pair, gen_best = (pairT, fitT) if fitT <= fitA else (pairA, fitA)
+            if gen_best < best_fit:
+                best_pair, best_fit = cand_pair, gen_best
+            history.append({
+                "gen": gen + 1, "best": gen_best,
+                "mean": (sum(fitsT) + sum(fitsA)) / (len(fitsT) + len(fitsA)),
+                "worst": max(max(fitsT), max(fitsA)),
+                "so_far": best_fit, "best_pair": cand_pair,
+            })
+            if verbose:
+                print(f"  gen {gen+1:3d}  最优 {gen_best:10.1f}  "
+                      f"TPH优 {fitT:10.1f}  ASH优 {fitA:10.1f}  "
+                      f"历史最优 {best_fit:10.1f}")
+
+            popT = self._breed_pair(popT, vecsT, gp.TASK_TERM_NAMES)
+            popA = self._breed_pair(popA, vecsA, gp.AGENT_TERM_NAMES)
+
+        # 冠军对选择：与单树/双树同口径（验证集挑冠军，train_best 对照）
+        champ = best_pair
+        champ_val = None
+        n_cand = 0
+        train_best = best_fit
+        pool_cand = [best_pair]
+        if self.val:
+            cand = ([best_pair] + [h["best_pair"] for h in history]
+                    + [(repT, repA)])
+            uniq = {}
+            for pa in cand:
+                k = (gp.to_source(pa[0]), gp.to_source(pa[1]))
+                if k not in uniq:
+                    uniq[k] = pa
+            cand = list(uniq.values())
+            _mean = lambda pa, ins: sum(self.evaluate_pair_vec(
+                pa[0], pa[1], ins)) / len(ins)
+            cand.sort(key=lambda pa: _mean(pa, self.train))
+            pool_cand = list(cand)
+            if self.cfg.champ_top and len(cand) > self.cfg.champ_top:
+                cand = cand[:self.cfg.champ_top]
+            n_cand = len(cand)
+            champ = min(cand, key=lambda pa: _mean(pa, self.val))
+            champ_val = _mean(champ, self.val)
+
+        fit_train = sum(self.evaluate_pair_vec(champ[0], champ[1], self.train)) / len(self.train)
+        res = GPHHResult(best_tree=champ, best_fitness=fit_train,
+                         history=[{k: v for k, v in h.items() if k != "best_pair"}
+                                  for h in history],
+                         n_eval=self.n_eval, elapsed=time.time() - t_start,
+                         val_fitness=champ_val, n_champ_cand=n_cand)
+        res.n_cand_all = len(pool_cand)
+        res.train_best = train_best
+        res.train_best_tree = best_pair
+        res.champ_pool = pool_cand
+        if self.test:
+            res.test_fitness = sum(self.evaluate_pair_vec(champ[0], champ[1], self.test)) / len(self.test)
+        return res
 
     def _breed(self, pop: List[tuple], fits: List[float],
                term_names=None) -> List[tuple]:

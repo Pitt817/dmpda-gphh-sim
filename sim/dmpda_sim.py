@@ -145,17 +145,21 @@ class Simulator:
     def __init__(self, ins, policy: Callable, filter_: Optional[Callable] = None,
                  mode: str = "agent", verbose: bool = False,
                  wait_strategy: str = "stay", phi: int = 10,
-                 realloc_on_deplete: bool = True):
+                 realloc_on_deplete: bool = True, arch: str = "single"):
         self.ins = ins
-        # 双树架构（2026-11-29 方案，仅 mode A）：policy 可传 (h_P, h_A) 对。
-        # h_P(sim, j, t) 负责任务优先级排序；h_A(sim, k, j, t) 负责联盟吸纳。
-        # 单树路径 policy 仍为 (sim, k, j, t) -> float，一行不动。
-        self.dual = isinstance(policy, (tuple, list)) and len(policy) == 2
+        # 三种架构，单树/旧双树路径一行不动：
+        #   single: policy = (sim,k,j,t)->float
+        #   dual  : policy = (h_P, h_A)，h_P(sim,j,t) 任务级，h_A(sim,k,j,t) 配对级
+        #   cogp  : policy = (h_TPH, h_ASH)，h_TPH(sim,j,t) 任务级，
+        #           h_ASH(sim,k,t) 智能体级（CoGP / Yu 2025）
+        self.arch = arch
+        self.dual = (isinstance(policy, (tuple, list)) and len(policy) == 2
+                     and arch in ("dual", "cogp"))
         if self.dual:
             if mode != "A":
-                raise ValueError("双树策略只支持 mode 'A'（用户拍板：B 保持单树）")
+                raise ValueError("树对策略只支持 mode 'A'（用户拍板：B 保持单树）")
             self.policy_p, self.policy_a = policy
-            self.policy = policy[1]      # 配对打分走树 A（_compute_scores 用）
+            self.policy = policy[1] if arch == "dual" else None
         else:
             self.policy_p = self.policy_a = None
             self.policy = policy
@@ -473,12 +477,23 @@ class Simulator:
     # 联盟，若先清空会让所有任务的 gap 退化为 γ_j，GP 失去态势感知。
     # ===================================================================== #
     def _compute_scores(self, T, K, t):
-        """重分配开始前预计算全部 (k,j) 的 RCS 分数。"""
+        """重分配开始前预计算分数。
+
+        single/dual：对每个 (k,j) 调配对级 policy。
+        cogp：ASH 是智能体级，每个 k 只算一次分，对全部 j 复用——这正是
+              CoGP 两阶段模板「先按 TPH 选任务、再按 ASH 选智能体」的解码。
+        """
         self._cand_cache = T
         self._n_un_cache = len(T)
         self._n_idle_cache = sum(1 for k in K
                                  if self.rob_state[k] == IDLE)
         sc = {}
+        if self.arch == "cogp":
+            agent_score = {k: self.policy_a(self, k, t) for k in K}
+            for k in K:
+                for j in T:
+                    sc[(k, j)] = agent_score[k]
+            return sc
         for k in K:
             for j in T:
                 sc[(k, j)] = self.policy(self, k, j, t)
@@ -494,6 +509,8 @@ class Simulator:
         """
         u, g = self.ins.u, self.ins.gamma
         if self.dual:
+            # dual 与 cogp 都按任务级树（P / TPH）排序；差别只在吸纳用的
+            # sc 是配对级（dual）还是智能体级（cogp）。
             order = sorted(T, key=lambda j: (-self.policy_p(self, j, t), j))
         else:
             order = sorted(T, key=lambda j: (-max(sc[(k, j)] for k in K), j))
@@ -1000,10 +1017,10 @@ class Simulator:
 
 def makespan(ins, policy, filter_=None, mode="agent",
              wait_strategy="stay", verbose=False,
-             realloc_on_deplete=True) -> Tuple[float, SimResult]:
+             realloc_on_deplete=True, arch="single") -> Tuple[float, SimResult]:
     """便捷入口。"""
     sim = Simulator(ins, policy, filter_=filter_, mode=mode,
                     wait_strategy=wait_strategy, verbose=verbose,
-                    realloc_on_deplete=realloc_on_deplete)
+                    realloc_on_deplete=realloc_on_deplete, arch=arch)
     res = sim.run()
     return res.makespan, res

@@ -180,6 +180,44 @@ def _t_prog(sim, k, j, t):
     return max(0.0, t - sim.rob_last_t[k])
 
 
+# ---- CoGP 架构（Yu 2025）的 ASH 智能体级终端 ---------------------------- #
+# 论文中 ASH 只接收智能体自身状态向量 X^AS_tk（位置/容量/能量/仓库），
+# 不含候选任务 j。这里把"改派代价"重定义为智能体自身属性：抽走它会损失
+# 什么，与它将被派往哪个火点无关。这样 ASH 可一次给每个 k 打一个分，
+# 再由低层模板选 argmax，符合 CoGP 的两阶段解码。
+def _a_ontask(sim, k, j, t):
+    """k 当前有在身任务（TRAVEL 或 WORK）则为 1。"""
+    return 1.0 if sim.rob_task[k] >= 0 else 0.0
+
+
+def _a_busy(sim, k, j, t):
+    """k 正在火点作业（WORK）则为 1；在途 TRAVEL 不算。"""
+    return 1.0 if sim.rob_state[k] == 2 else 0.0
+
+
+def _a_aband(sim, k, j, t):
+    """k 当前任务的剩余火势；空闲则为 0。抽走它意味着放弃这些压制。"""
+    cur = sim.rob_task[k]
+    if cur < 0:
+        return 0.0
+    return sim.current_demand(cur, t)
+
+
+def _a_lose(sim, k, j, t):
+    """抽走 k 后其原联盟压不住（U−u_k ≤ γ）则为 1；空闲则为 0。"""
+    cur = sim.rob_task[k]
+    if cur < 0:
+        return 0.0
+    return 1.0 if sim.projected_power(cur) - sim.ins.u[k] <= sim.ins.gamma[cur] + 1e-12 else 0.0
+
+
+def _a_prog(sim, k, j, t):
+    """k 在当前任务上已投入的时长；空闲为 0。"""
+    if sim.rob_task[k] < 0:
+        return 0.0
+    return max(0.0, t - sim.rob_last_t[k])
+
+
 def _t_one(sim, k, j, t):
     return 1.0
 
@@ -221,6 +259,23 @@ TERM_NAMES = list(TERMINALS)
 #   树 A（联盟分配，签名 (k,j,t)）用全部终端。
 TASK_TERM_NAMES = ["q", "gamma", "age", "csz", "gap", "nun", "nidle",
                    "one", "zero"]
+
+# CoGP 架构（2026-11-30）：ASH 智能体级终端集。
+#   树 TPH（签名 (j,t)）用 TASK_TERM_NAMES；
+#   树 ASH（签名 (k,t)）用 AGENT_TERM_NAMES，只依赖 k 自身状态，
+#   不读候选火点 j——这是与旧双树 A（配对级）的本质区别。
+AGENT_TERMINALS = {
+    "u":      (_t_u,     "灭火速率 u_k"),
+    "grem":   (_t_grem,  "剩余可压制总量 G_k^rem"),
+    "ontask": (_a_ontask, "k 有在身任务则为 1"),
+    "busy":   (_a_busy,  "k 正作业（WORK）则为 1"),
+    "aband":  (_a_aband, "k 当前任务的剩余火势（放弃代价）"),
+    "lose":   (_a_lose,  "抽走 k 后原联盟压不住则为 1"),
+    "prog":   (_a_prog,  "k 已投入当前任务的时长"),
+    "one":    (_t_one,   "常量 1"),
+    "zero":   (_t_zero,  "常量 0"),
+}
+AGENT_TERM_NAMES = list(AGENT_TERMINALS)
 
 # 编译 lambda 时用到的形参顺序
 ARGS = ", ".join(TERM_NAMES)
@@ -345,13 +400,16 @@ def compile_tree(node: Tree, term_names: List[str] = None) -> Callable:
 
 
 def scores_of(compiled: Callable, sim, k: int, j: int, t: float,
-              term_names: List[str] = None) -> float:
+              term_names: List[str] = None,
+              terminals: dict = None) -> float:
     """按 term_names 顺序取全部终端值并调用编译好的函数。
 
     按名字遍历而非硬编码位置，增删终端时不会错位。
+    terminals 可覆盖终端表（CoGP 的 ASH 用 AGENT_TERMINALS）。
     """
     names = term_names or TERM_NAMES
-    v = compiled(*[TERMINALS[name][0](sim, k, j, t) for name in names])
+    tbl = terminals or TERMINALS
+    v = compiled(*[tbl[name][0](sim, k, j, t) for name in names])
     if v != v:                      # NaN
         return -1e18
     if v > 1e18:
@@ -434,9 +492,12 @@ def make_policy(tree: Tree, scope: str = "pair") -> Callable:
 
     scope="pair"（默认）：(sim, rob, task, t) -> float，用全部 18 个终端，
         即单树 RCS 与双树中的树 A（联盟分配树）。
-    scope="task"：（双树中的树 P，任务优先级树）
+    scope="task"：（双树中的树 P / CoGP 的树 TPH，任务优先级树）
         (sim, task, t) -> float，只用 TASK_TERM_NAMES 任务级终端；
         终端函数签名仍是 (sim,k,j,t)，此处 k 传 -1（任务级终端不读 k）。
+    scope="agent"：（CoGP 的树 ASH，智能体选择树）
+        (sim, rob, t) -> float，只用 AGENT_TERM_NAMES 智能体级终端；
+        j 传 -1（智能体级终端不读候选火点）。
     """
     if scope == "task":
         fn = compile_tree(tree, TASK_TERM_NAMES)
@@ -447,6 +508,17 @@ def make_policy(tree: Tree, scope: str = "pair") -> Callable:
         policy_task.tree = tree
         policy_task.source = to_infix(tree)
         return policy_task
+
+    if scope == "agent":
+        fn = compile_tree(tree, AGENT_TERM_NAMES)
+
+        def policy_agent(sim, rob, t):
+            return scores_of(fn, sim, rob, -1, t,
+                             AGENT_TERM_NAMES, AGENT_TERMINALS)
+
+        policy_agent.tree = tree
+        policy_agent.source = to_infix(tree)
+        return policy_agent
 
     fn = compile_tree(tree)
 

@@ -32,6 +32,9 @@ INF = float("inf")
 # Q4 消融开关的模块级运行配置：main / run_seed 各设置一次，
 # eval_rule 与 mspan_vector 读它，避免改动所有调用点。
 REALLOC_ON_DEPLETE = 1
+# 当前架构：single/dual/cogp。评估侧（eval_rule/mspan_vector）据此向
+# Simulator 传 arch，确保 cogp 的 ASH 走智能体级打分路径。
+ARCH = "single"
 
 
 def tl_of(ins):
@@ -52,7 +55,7 @@ def eval_rule(policy, instances, filter_, mode, wait_strategy="stay"):
         tl = tl_of(ins)
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
-                            wait_strategy=wait_strategy,
+                            wait_strategy=wait_strategy, arch=ARCH,
                             realloc_on_deplete=bool(REALLOC_ON_DEPLETE))
             r = sim.run(time_limit=tl)
         except DeadlockError:
@@ -73,7 +76,7 @@ def mspan_vector(policy, instances, filter_, mode):
         tl = tl_of(ins)
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
-                            wait_strategy="stay",
+                            wait_strategy="stay", arch=ARCH,
                             realloc_on_deplete=bool(REALLOC_ON_DEPLETE))
             r = sim.run(time_limit=tl)
         except DeadlockError:
@@ -126,20 +129,26 @@ def paired_t(a, b):
 
 def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
-    global REALLOC_ON_DEPLETE
+    global REALLOC_ON_DEPLETE, ARCH
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
      parsimony, champ_top, dump_top, want_dump, rod,
-     arch, pop_task, pop_assign) = job
+     arch, pop_task, pop_assign, selection) = job
     REALLOC_ON_DEPLETE = rod
+    ARCH = arch
     filter_ = FILTERS[filt_name]
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
                      parsimony=parsimony, champ_top=champ_top,
                      realloc_on_deplete=rod, arch=arch,
-                     pop_task=pop_task, pop_assign=pop_assign)
+                     pop_task=pop_task, pop_assign=pop_assign,
+                     selection=selection)
     g = GPHH(train, test=test, val=val, filter_=filter_, cfg=cfg)
     if arch == "dual":
         res = g.run_dual(verbose=False)
         return _pack_dual(sd, res, train, test, val, allins, filter_,
+                          mode, want_dump, dump_top)
+    if arch == "cogp":
+        res = g.run_cogp(verbose=False)
+        return _pack_cogp(sd, res, train, test, val, allins, filter_,
                           mode, want_dump, dump_top)
     res = g.run(verbose=False)
 
@@ -237,6 +246,58 @@ def _pack_dual(sd, res, train, test, val, allins, filter_, mode,
     }
 
 
+def _cogp_policy(tph_tree, ash_tree):
+    """还原 CoGP 树对为 (TPH 任务级, ASH 智能体级) policy。"""
+    return (gp.make_policy(tph_tree, scope="task"),
+            gp.make_policy(ash_tree, scope="agent"))
+
+
+def _pack_cogp(sd, res, train, test, val, allins, filter_, mode,
+               want_dump, dump_top):
+    """把 run_cogp 的结果打包成与 _pack_dual 同构的 run 记录（字段 _p/_a）。"""
+    cands = []
+    if want_dump:
+        for pa in res.champ_pool[:dump_top]:
+            vec = mspan_vector(_cogp_policy(pa[0], pa[1]), allins, filter_, mode)
+            cands.append({"src_p": gp.to_source(pa[0]),
+                          "src_a": gp.to_source(pa[1]),
+                          "infix_p": gp.to_infix(pa[0]),
+                          "infix_a": gp.to_infix(pa[1]),
+                          "depth": gp.depth(pa[0]) + gp.depth(pa[1]),
+                          "size": gp.size(pa[0]) + gp.size(pa[1]),
+                          "mspan": vec})
+
+    fte_tb, okte_tb = (None, None)
+    if val:
+        fte_tb, okte_tb = eval_rule(_cogp_policy(*res.train_best_tree),
+                                   test, filter_, mode)
+    pol_best = _cogp_policy(*res.best_tree)
+    _, ok_tr = eval_rule(pol_best, train, filter_, mode)
+    _, ok_te = eval_rule(pol_best, test, filter_, mode)
+    return {
+        "seed": sd,
+        "best_src_p": gp.to_source(res.best_tree[0]),
+        "best_src_a": gp.to_source(res.best_tree[1]),
+        "best_infix_p": gp.to_infix(res.best_tree[0]),
+        "best_infix_a": gp.to_infix(res.best_tree[1]),
+        "best_fit": res.best_fitness,
+        "train_best": res.train_best,
+        "train_best_src_p": gp.to_source(res.train_best_tree[0]),
+        "train_best_src_a": gp.to_source(res.train_best_tree[1]),
+        "val_fit": res.val_fitness,
+        "test_fit": res.test_fitness,
+        "n_champ_cand": res.n_champ_cand,
+        "n_cand_all": res.n_cand_all,
+        "fte_tb": fte_tb,
+        "n_eval": res.n_eval,
+        "hist": [(h["gen"], h["best"], h["mean"], h["worst"], h["so_far"])
+                 for h in res.history],
+        "simp_infix_p": gp.to_infix(gp.simplify(res.best_tree[0])),
+        "simp_infix_a": gp.to_infix(gp.simplify(res.best_tree[1])),
+        "cands": cands,
+    }
+
+
 def parse_src(src: str):
     """把 gp.to_source 形式的前缀表达式还原成树，用于跨进程传回的 rule 字符串。"""
     ns = {}
@@ -282,12 +343,17 @@ def main():
     ap.add_argument("--mode", default="agent",
                     choices=["agent", "task", "A", "B"],
                     help="agent/task 为旧决策方式；A/B 为 v3 联盟重构方式")
-    ap.add_argument("--arch", default="single", choices=["single", "dual"],
-                    help="dual = 双树协同进化（树P排任务+树A分联盟），仅 mode A")
+    ap.add_argument("--arch", default="single",
+                    choices=["single", "dual", "cogp"],
+                    help="dual = 双树 CCGA（树P排任务+树A配对打分）；"
+                         "cogp = CoGP Yu2025（TPH任务级+ASH智能体级），仅 mode A")
     ap.add_argument("--pop-task", type=int, default=None,
-                    help="双树：任务优先级子群规模（默认 100，quick 10）")
+                    help="双树/cogp：任务优先级子群规模（默认 100，quick 10）")
     ap.add_argument("--pop-assign", type=int, default=None,
-                    help="双树：联盟分配子群规模（默认 100，quick 10）")
+                    help="双树/cogp：分配子群规模（默认 100，quick 10）")
+    ap.add_argument("--selection", default="tournament",
+                    choices=["tournament", "lexicase"],
+                    help="树对父本选择算子；CoGP 论文用 lexicase（按逐实例表现过滤）")
     ap.add_argument("--realloc-on-deplete", type=int, default=1,
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
@@ -307,9 +373,9 @@ def main():
         te_m, te_n = tr_m, tr_n
     pop = args.pop or (20 if quick else 200)
     gen = args.gen or (10 if quick else 50)
-    # 双树仅支持方式 A（用户拍板 2026-11-29：B 保持单树作对照）
-    if args.arch == "dual" and args.mode != "A":
-        print(f"  ⚠ --arch dual 只支持 mode A，已把 --mode {args.mode} 改为 A")
+    # 双树 / CoGP 仅支持方式 A（用户拍板 2026-11-29：B 保持单树作对照）
+    if args.arch in ("dual", "cogp") and args.mode != "A":
+        print(f"  ⚠ --arch {args.arch} 只支持 mode A，已把 --mode {args.mode} 改为 A")
         args.mode = "A"
     pop_task = args.pop_task or (10 if quick else 100)
     pop_assign = args.pop_assign or (10 if quick else 100)
@@ -341,8 +407,10 @@ def main():
                  "task": "方式二 任务触发",
                  "A": "方式 A 串行优先级 + 全量重分配",
                  "B": "方式 B 平行联盟"}[args.mode]
-    arch_name = (f"双树协同进化 P{pop_task}+A{pop_assign}"
-                 if args.arch == "dual" else "单树")
+    arch_name = {"single": "单树",
+                 "dual": f"双树协同进化 P{pop_task}+A{pop_assign}",
+                 "cogp": f"CoGP TPH{pop_task}+ASH{pop_assign}"
+                         f"（父本 {args.selection}）"}[args.arch]
     print(f"  种群 {pop}，代数 {gen}，决策方式 {mode_name}，架构 {arch_name}，"
           f"过滤器 {args.filter}，"
           f"DEPLETE 重排 {'开' if args.realloc_on_deplete else '关'}")
@@ -380,7 +448,7 @@ def main():
              args.mode, args.filter, pop, gen, args.parsimony,
              args.champ_top, args.dump_top, bool(args.dump),
              args.realloc_on_deplete,
-             args.arch, pop_task, pop_assign)
+             args.arch, pop_task, pop_assign, args.selection)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -419,8 +487,9 @@ def main():
             "meta": {"n_train": ntr, "n_val": nv, "n_test": len(test),
                      "pop": pop, "gen": gen, "mode": args.mode,
                      "arch": args.arch,
-                     "pop_task": pop_task if args.arch == "dual" else None,
-                     "pop_assign": pop_assign if args.arch == "dual" else None,
+                     "selection": args.selection if args.arch in ("dual", "cogp") else None,
+                     "pop_task": pop_task if args.arch in ("dual", "cogp") else None,
+                     "pop_assign": pop_assign if args.arch in ("dual", "cogp") else None,
                      "filter": args.filter, "parsimony": args.parsimony,
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
@@ -516,14 +585,19 @@ def main():
     if pick["test_fit"] is not None:
         print(f"  本个体测试集 makespan : {pick['test_fit']:.1f}")
     print()
-    if args.arch == "dual":
-        print("  进化出的双树规则（分值越大越优先）：")
-        print(f"    树 P（任务优先级）: {pick['best_infix_p']}")
-        print(f"    树 A（联盟分配）  : {pick['best_infix_a']}")
+    if args.arch in ("dual", "cogp"):
+        if args.arch == "cogp":
+            print("  进化出的 CoGP 双树规则（分值越大越优先）：")
+            print(f"    树 TPH（任务优先级）: {pick['best_infix_p']}")
+            print(f"    树 ASH（智能体选择）: {pick['best_infix_a']}")
+        else:
+            print("  进化出的双树规则（分值越大越优先）：")
+            print(f"    树 P（任务优先级）: {pick['best_infix_p']}")
+            print(f"    树 A（联盟分配）  : {pick['best_infix_a']}")
         if pick["simp_infix_p"] != pick["best_infix_p"]:
-            print(f"    树 P 化简后: {pick['simp_infix_p']}")
+            print(f"    树 TPH/P 化简后: {pick['simp_infix_p']}")
         if pick["simp_infix_a"] != pick["best_infix_a"]:
-            print(f"    树 A 化简后: {pick['simp_infix_a']}")
+            print(f"    树 ASH/A 化简后: {pick['simp_infix_a']}")
     else:
         print("  进化出的规则 RCS（分值越大越优先）：")
         print(f"    {pick['best_infix']}")
@@ -536,6 +610,9 @@ def main():
     print("  " + "-" * 70)
     if args.arch == "dual":
         policy = make_sim_policy(pick["best_src_p"], pick["best_src_a"])
+    elif args.arch == "cogp":
+        policy = _cogp_policy(parse_src(pick["best_src_p"]),
+                              parse_src(pick["best_src_a"]))
     else:
         policy = gp.make_policy(parse_src(pick["best_src"]))
     ftr_e, oktr = eval_rule(policy, train, filter_, args.mode)

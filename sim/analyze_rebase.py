@@ -53,6 +53,8 @@ DEFAULT_DUMPS = [
     ("方式 A 200/50", os.path.join(ART, "champ_dump_A.json")),
     ("方式 B 200/50", os.path.join(ART, "champ_dump_B.json")),
     ("双树 A 100+100", os.path.join(ART, "champ_dump_dualA.json")),
+    ("CoGP lexicase", os.path.join(ART, "champ_dump_cogp_lex.json")),
+    ("CoGP tournament", os.path.join(ART, "champ_dump_cogp_tour.json")),
 ]
 
 
@@ -131,10 +133,15 @@ def recompute(path):
     filt = FILTERS[meta.get("filter", "feasible")]
     test = build_test(meta)
     vals, oks, seeds = [], [], []
+    arch = meta.get("arch", "single")
     for r in d["runs"]:
-        if "train_best_src_p" in r:      # 双树 dump（arch=dual）
-            pol = (gp.make_policy(parse_src(r["train_best_src_p"]), scope="task"),
-                   gp.make_policy(parse_src(r["train_best_src_a"]), scope="pair"))
+        if "train_best_src_p" in r:
+            if arch == "cogp":          # CoGP：ASH 智能体级
+                pol = (gp.make_policy(parse_src(r["train_best_src_p"]), scope="task"),
+                       gp.make_policy(parse_src(r["train_best_src_a"]), scope="agent"))
+            else:                       # 旧双树 CCGA：树 A 配对级
+                pol = (gp.make_policy(parse_src(r["train_best_src_p"]), scope="task"),
+                       gp.make_policy(parse_src(r["train_best_src_a"]), scope="pair"))
         else:
             tree = parse_src(r["train_best_src"])
             pol = gp.make_policy(tree)
@@ -143,7 +150,7 @@ def recompute(path):
             tl = finite_tl(ins)
             try:
                 sim = Simulator(ins, pol, filter_=filt, mode=mode,
-                                wait_strategy="stay",
+                                wait_strategy="stay", arch=arch,
                                 realloc_on_deplete=rod)
                 res = sim.run(time_limit=tl)
                 if res.completed_all:
@@ -262,6 +269,21 @@ def main():
         show_layer("④ 双树 vs 重基线 200/50 agent", reb, dual)
     else:
         print("  [跳过] ④ 双树：实验尚未完成（dump 未生成）\n")
+
+    # ---- CoGP（2026-11-30）：⑤ 相对旧机制 / ⑥ Lexicase vs Tournament ----
+    cogp_l = recs.get("CoGP lexicase")
+    cogp_t = recs.get("CoGP tournament")
+    if reb and cogp_l:
+        show_layer("⑤ CoGP lexicase vs 重基线 200/50 agent（相对最开始机制）",
+                   reb, cogp_l)
+    if dual and cogp_l:
+        show_layer("⑤ CoGP lexicase vs 双树 CCGA（ASH 智能体级 vs 配对级）",
+                   dual, cogp_l)
+    if cogp_t and cogp_l:
+        show_layer("⑥ Lexicase vs Tournament（同 CoGP 架构，仅选择算子不同）",
+                   cogp_t, cogp_l)
+    if not (cogp_l and cogp_t):
+        print("  [跳过] ⑤⑥ CoGP：实验尚未完成（dump 未生成）\n")
 
 
 if __name__ == "__main__":
