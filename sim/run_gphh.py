@@ -38,6 +38,9 @@ ARCH = "single"
 # agent_r 的 lose 硬过滤开关（1=模板禁令 / 0=交给 GP）。main 与 run_seed
 # 各设置一次，评估侧 eval_rule / mspan_vector 读它，避免改动所有调用点。
 LOSE_FILTER = 1
+# gap 终端口径开关（1=自排除，0=旧口径）。main 与 run_seed 各设置一次，
+# gp_core._t_gap 读它；0 为默认，保证历史 dump 结果逐位可复现。
+GAP_SYM = 0
 
 
 def tl_of(ins):
@@ -135,13 +138,14 @@ def paired_t(a, b):
 
 def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
-    global REALLOC_ON_DEPLETE, ARCH, LOSE_FILTER
+    global REALLOC_ON_DEPLETE, ARCH, LOSE_FILTER, GAP_SYM
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
      parsimony, champ_top, dump_top, want_dump, rod,
-     arch, pop_task, pop_assign, selection, lf) = job
+     arch, pop_task, pop_assign, selection, lf, gap_sym) = job
     REALLOC_ON_DEPLETE = rod
     ARCH = arch
     LOSE_FILTER = lf
+    gp.GAP_SYM = gap_sym
     filter_ = FILTERS[filt_name]
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
                      parsimony=parsimony, champ_top=champ_top,
@@ -368,6 +372,9 @@ def main():
     ap.add_argument("--realloc-on-deplete", type=int, default=1,
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
+    ap.add_argument("--gap-sym", type=int, default=0, choices=[0, 1],
+                    help="gap 终端口径：0=旧口径（默认，历史可复现）；"
+                         "1=自排除（评估 j==rob_task[k] 时扣 u_k，改派两侧对称）")
     ap.add_argument("--lose-filter", type=int, default=0,
                     choices=[0, 1],
                     help="agent_r 的 lose 硬过滤：1=模板禁止『抽走会失守』的改派"
@@ -395,6 +402,8 @@ def main():
     args = ap.parse_args()
     REALLOC_ON_DEPLETE = args.realloc_on_deplete
     LOSE_FILTER = args.lose_filter
+    GAP_SYM = args.gap_sym
+    gp.GAP_SYM = args.gap_sym
 
     quick = args.quick
     # 训练 / 测试默认**同分布、不同种子**，否则"泛化差距"里混入了分布偏移，
@@ -455,6 +464,8 @@ def main():
     if args.mode == "agent_r":
         print(f"  agent_r lose 硬过滤："
               f"{'开（模板禁令，旧语义）' if args.lose_filter else '关（交给 GP 的 lose 终端 + gain>0）'}")
+    print(f"  gap 终端口径："
+          f"{'自排除（改派两侧对称）' if args.gap_sym else '旧口径（默认，历史可复现）'}")
     print(f"  冠军选择 {'开启（验证集挑冠军）' if val else '关闭（直接取训练集最优）'}，"
           f"简约压力 parsimony = {args.parsimony}")
     if val and len(val) < 0.5 * len(train):
@@ -490,7 +501,7 @@ def main():
              args.champ_top, args.dump_top, bool(args.dump),
              args.realloc_on_deplete,
              args.arch, pop_task, pop_assign, args.selection,
-             args.lose_filter)
+             args.lose_filter, args.gap_sym)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -539,6 +550,7 @@ def main():
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
                      "lose_filter": args.lose_filter,
+                     "gap_sym": args.gap_sym,
                      # 离线复算必须知道划分与测试集规模，否则会静默重建
                      # 一个和训练时不同的测试集（2026-12-01 bug 修复）。
                      "split_seed": args.split_seed,

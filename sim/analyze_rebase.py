@@ -149,6 +149,9 @@ def recompute(path):
     rod = bool(meta.get("realloc_on_deplete", 1))
     # agent_r 的 lose 开关：历史 dump 无该字段时回退 1（旧语义），保证可复现。
     lf = bool(meta.get("lose_filter", 1))
+    # gap 终端口径：历史 dump 无该字段时回退 0（旧口径），保证逐位可复现。
+    # 设置模块级开关，gp_core._t_gap 读它，与训练侧口径保持一致。
+    gp.GAP_SYM = int(meta.get("gap_sym", 0))
     filt = FILTERS[meta.get("filter", "feasible")]
     test = build_test(meta)
     vals, oks, seeds = [], [], []

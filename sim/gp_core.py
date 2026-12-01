@@ -115,13 +115,27 @@ def _t_csz(sim, k, j, t):
     return float(len(sim.coalition[j]))
 
 
-def _t_gap(sim, k, j, t):
-    """γ_j − U(C_j)：>0 表示当前压不住。
+# gap 终端的口径开关（2026-12-02）。0=旧口径（默认，历史结果逐位可复现）；
+# 1=自排除口径：评估的火点恰为 k 当前目标时，从 projected_power 里扣除
+# u_k，使"留守 vs 改派"两侧都不含 k 自身能力。
+# main / run_seed 各设置一次，终端函数读它，避免改动所有 policy 调用点。
+GAP_SYM = 0
 
-    用 projected_power（含在途智能体），这样同一决策时刻里后决策的
-    智能体能看到先决策者的指派——这正是"避免过度集中"所需的信息。
+
+def _t_gap(sim, k, j, t):
+    """γ_j − U_j^{proj}(t)，>0 表示按当前预期压不住。
+
+    GAP_SYM=0（旧口径）：U^proj 含在途者，用于让同轮后决策者看到先决策者
+      的指派；此时若 k 已在 j 上，U^proj 也含 u_k —— 改派时"留"的一侧
+      被自身能力压低，形成系统性偏向"离开"的偏置。
+    GAP_SYM=1（自排除口径）：当 j == rob_task[k] 时扣除 u_k，两个方向
+      的 gap 都不含 k 自身，打分尺子对称。分配阶段 k 为 IDLE
+      （rob_task=-1），两种口径完全相同。
     """
-    return sim.ins.gamma[j] - sim.projected_power(j)
+    U = sim.projected_power(j)
+    if GAP_SYM and k >= 0 and sim.rob_task[k] == j:
+        U -= sim.ins.u[k]
+    return sim.ins.gamma[j] - U
 
 
 def _t_nun(sim, k, j, t):
