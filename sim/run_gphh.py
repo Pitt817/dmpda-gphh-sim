@@ -341,8 +341,9 @@ def main():
     ap.add_argument("--pop", type=int, default=None)
     ap.add_argument("--gen", type=int, default=None)
     ap.add_argument("--mode", default="agent",
-                    choices=["agent", "task", "A", "B"],
-                    help="agent/task 为旧决策方式；A/B 为 v3 联盟重构方式")
+                    choices=["agent", "agent_r", "task", "A", "B"],
+                    help="agent/task 为旧决策方式；A/B 为 v3 联盟重构方式；"
+                         "agent_r = agent + 受控局部改派（方案 v1）")
     ap.add_argument("--arch", default="single",
                     choices=["single", "dual", "cogp"],
                     help="dual = 双树 CCGA（树P排任务+树A配对打分）；"
@@ -404,6 +405,7 @@ def main():
           f"验证实例 {len(val) if val else 0} 个，"
           f"测试实例 {len(test)} 个 (M={te_m}, N={te_n})")
     mode_name = {"agent": "方式一 智能体触发",
+                 "agent_r": "方式一 + 受控局部改派",
                  "task": "方式二 任务触发",
                  "A": "方式 A 串行优先级 + 全量重分配",
                  "B": "方式 B 平行联盟"}[args.mode]

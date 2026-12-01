@@ -121,6 +121,7 @@ class SimResult:
     n_deplete: int = 0         # 灭火剂耗尽次数
     n_rebound: int = 0         # 联盟缩减导致净速率由负转正的次数（火势反弹）
     n_realloc: int = 0         # 全量重分配次数（mode A/B）
+    n_redirect: int = 0        # 受控局部改派次数（mode agent_r）
     max_residual: float = 0.0  # max|q(ct)|，应≈0，校验 ct 求解精度
     robot_busy_time: List[float] = field(default_factory=list)
     robot_work_time: List[float] = field(default_factory=list)
@@ -138,6 +139,7 @@ class Simulator:
     mode     : "agent" = 方式一（智能体触发，逐个加入）
                "task"  = 方式二（任务触发，一次性构建联盟）
                "A"/"B" = v3 联盟重构（一般化触发 + 全量重分配）
+               "agent_r" = agent + 受控局部改派（新火点出现时不一刀切锁在役者）
     wait_strategy : "stay"（能力不足时原地等待支援，论文一致）
                     "release"（能力不足时放弃并释放）
     """
@@ -163,6 +165,8 @@ class Simulator:
         else:
             self.policy_p = self.policy_a = None
             self.policy = policy
+        if mode == "agent_r" and self.dual:
+            raise ValueError("agent_r 只支持单树（受控改派需要一个配对级 f(k,j,t)）")
         self.filter_ = filter_
         self.mode = mode
         self.verbose = verbose
@@ -213,6 +217,8 @@ class Simulator:
         self.n_deplete = 0
         self.n_rebound = 0
         self.n_realloc = 0
+        self.n_redirect = 0
+        self.new_tasks_since_decision: List[int] = []  # agent_r：待评估改派的新火点
         self.log: List[str] = []
 
     # ===================================================================== #
@@ -295,6 +301,8 @@ class Simulator:
             self._advance(j, t)
             newly.append(j)
             self._det_ptr += 1
+        if self.mode == "agent_r" and newly:
+            self.new_tasks_since_decision.extend(newly)
         return newly
 
     def _undetected_next_time(self) -> Optional[float]:
@@ -401,6 +409,62 @@ class Simulator:
         self.n_decisions += 1
         return best
 
+    def _try_redirect(self, t: float, heap: list) -> None:
+        """受控局部改派（mode agent_r，2026-12-01 方案 v1）。
+
+        新检测到的火点出现时，在空闲智能体照常接单之后评估在役者：
+        只对「抽走后原火点不失守」且「改派净收益 > 0」的在役者改派。
+        三道隔离保证不触发 A 模式的全量洗牌正反馈：
+          1. 非全量：只针对 new_tasks_since_decision 里的新火点；
+          2. lose 硬过滤：抽走 k 后原联盟 U−u_k ≤ γ 的直接跳过；
+          3. 收益门槛：f(k,j_new,t) − f(k,j_old,t) > 0 才改（无人为阈值）。
+        """
+        targets = [j for j in self.new_tasks_since_decision
+                   if self.detected[j] and not self.completed[j]]
+        self.new_tasks_since_decision.clear()
+        if not targets or self.policy is None:
+            return
+
+        # 在役者：WORK / TRAVEL（IDLE 已由 _decision_stage 处理过）
+        busy = [k for k in range(self.M)
+                if self.rob_state[k] in (WORK, TRAVEL)]
+        if not busy:
+            return
+
+        for j_new in targets:
+            # 每个新火点独立评估；已派去的不再重复
+            for k in list(busy):
+                st = self.rob_state[k]
+                if st not in (WORK, TRAVEL):
+                    continue
+                j_old = self.rob_task[k]
+                if j_old < 0 or self.completed[j_old]:
+                    continue
+                # 隔离 2：抽走 k 会让原火点失守 → 跳过
+                if (self.projected_power(j_old) - self.ins.u[k]
+                        <= self.ins.gamma[j_old] + EPS):
+                    continue
+                # 隔离 3：改派净收益（同一棵树换 j 调用，终端语义自动切换）
+                gain = (self.policy(self, k, j_new, t)
+                        - self.policy(self, k, j_old, t))
+                if not (gain > 0.0):
+                    continue
+                # 执行改派：先摘出原联盟/在途，再重派
+                prev_U = self.projected_power(j_old)
+                if st == WORK:
+                    self.coalition[j_old].discard(k)
+                else:
+                    self._clear_target(k)      # 扣减 pending_u[j_old]
+                self._redispatch(k, j_new, t, heap)
+                self.n_redirect += 1
+                busy.remove(k)                 # 一个 k 只改派一次
+                # 原火点联盟缩减 → 重排事件 + 反弹判定
+                self._refresh_task_events(j_old, t, heap, prev_U=prev_U)
+                if self.verbose:
+                    self.log.append(
+                        f"  t={t:8.2f} 受控改派 r{k}: T{j_old} -> T{j_new} "
+                        f"(收益 {gain:.4f})")
+
     def _dispatch(self, k: int, j: int, t: float, heap: list) -> None:
         travel = self.travel_time(k, j)
         arrive_t = t + travel
@@ -418,7 +482,7 @@ class Simulator:
 
     def _decision_stage(self, idle: List[int], t: float, heap: list) -> List[int]:
         """返回未能指派的智能体列表。"""
-        if self.mode == "agent":
+        if self.mode in ("agent", "agent_r"):
             unassigned = []
             # 论文 Algorithm 1 line 5：按能力升序，弱的先挑
             for k in sorted(idle, key=lambda k: self.ins.u[k]):
@@ -984,6 +1048,10 @@ class Simulator:
             if idle:
                 idle = self._decision_stage(idle, self.t, heap) or []
 
+            # agent_r：空闲者照常接单后，评估新火点是否要抽调在役者
+            if self.mode == "agent_r" and self.new_tasks_since_decision:
+                self._try_redirect(self.t, heap)
+
             if not heap:
                 nxt = self._undetected_next_time()
                 if nxt is None:
@@ -1009,6 +1077,7 @@ class Simulator:
         res.n_refill = self.n_refill
         res.n_deplete = self.n_deplete
         res.n_rebound = self.n_rebound
+        res.n_redirect = self.n_redirect
         res.robot_busy_time = list(self.rob_busy)
         res.robot_work_time = list(self.rob_work)
         res.log = self.log

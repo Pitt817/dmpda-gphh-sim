@@ -37,7 +37,8 @@ class GPHHConfig:
     max_size: int = 60             # 膨胀控制：节点数上限
     parsimony: float = 0.0         # 简约压力：选择适应度 += parsimony * 节点数
     champ_top: int = 0             # 冠军候选数上限（按训练集适应度预筛，0=不限）
-    mode: str = "agent"            # "agent" 方式一 / "task" 方式二
+    mode: str = "agent"            # "agent" 方式一 / "task" 方式二 /
+                                   # "A"/"B" 联盟重构 / "agent_r" 受控改派
     wait_strategy: str = "stay"
     seed: int = 0
     realloc_on_deplete: int = 1    # Q4 消融：DEPLETE 撤离是否触发重分配
