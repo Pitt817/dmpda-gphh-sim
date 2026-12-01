@@ -137,6 +137,10 @@ class GPHH:
         for ins in instances:
             tl = self._time_limit(ins)
             try:
+                # TODO(P0, 2026-12-01 暂缓)：dual 路径漏传 arch="dual"，
+                # Simulator 按 arch="single" 把 tuple policy 当单树，
+                # _compute_scores 会抛 TypeError。修法：传入 arch="dual"。
+                # 用户决定先不动 dual/cogp，只影响这两条架构。
                 sim = Simulator(ins, (polP, polA), filter_=self.filter_,
                                 mode="A", wait_strategy=self.cfg.wait_strategy,
                                 realloc_on_deplete=bool(self.cfg.realloc_on_deplete),

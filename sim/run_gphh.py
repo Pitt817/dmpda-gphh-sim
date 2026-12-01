@@ -317,6 +317,9 @@ def parse_src(src: str):
 
 def main():
     global REALLOC_ON_DEPLETE, LOSE_FILTER
+    # TODO(P0, 2026-12-01 暂缓)：这里漏了 global ARCH 与 ARCH = args.arch。
+    # 多进程时父进程 ARCH 仍是 "single"，dual/cogp 收尾 eval_rule 把 tuple
+    # policy 交给 Simulator 会抛 TypeError。只影响 dual/cogp，用户决定暂缓。
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="小规模冒烟测试")
     ap.add_argument("--seeds", type=int, default=1,
@@ -530,6 +533,11 @@ def main():
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
                      "lose_filter": args.lose_filter,
+                     # 离线复算必须知道划分与测试集规模，否则会静默重建
+                     # 一个和训练时不同的测试集（2026-12-01 bug 修复）。
+                     "split_seed": args.split_seed,
+                     "bigger_test": bool(args.bigger_test),
+                     "te_m": te_m, "te_n": te_n,
                      "elapsed": el},
             "baselines": {k: {"train": v[0], "test": v[1]}
                           for k, v in baselines.items()},

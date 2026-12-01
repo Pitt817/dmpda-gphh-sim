@@ -271,21 +271,28 @@ class Simulator:
                 f"是否漏了 pending_u[j] += u[k]")
 
     def check_invariants(self) -> bool:
-        """自检：pending_u / projected_power 非负，TRAVEL 智能体必有在途目标。
+        """自检：pending_u 非负且与在途目标严格对账，projected_power 非负。
 
-        正常训练路径由 _clear_target 的即时断言兜底；本方法供端到端回归
-        在仿真结束后对全量状态做一次完整校验。
+        原版只查非负，重复登记（只加不减）会被放过；现按 TRAVEL 状态重建
+        期望值逐火点核对，能同时抓漏登记和重复登记。
         """
+        expected = [0.0] * self.N
+        for k in range(self.M):
+            if self.rob_state[k] == TRAVEL:
+                j = self.rob_target[k]
+                assert j >= 0, (
+                    f"r{k} 为 TRAVEL 但 rob_target={j}")
+                expected[j] += self.ins.u[k]
         for j in range(self.N):
-            assert self.pending_u[j] >= -PENDING_TOL, (
-                f"pending_u[{j}]={self.pending_u[j]:.6g} < 0")
+            pu = self.pending_u[j]
+            assert pu >= -PENDING_TOL, (
+                f"pending_u[{j}]={pu:.6g} < 0")
+            assert abs(pu - expected[j]) <= PENDING_TOL, (
+                f"pending_u[{j}]={pu:.6g} 与在途目标对账值 {expected[j]:.6g} 不符："
+                f"检查派工/改派路径是否漏登记或重复登记")
             u = self.projected_power(j)
             assert u >= -PENDING_TOL, (
                 f"projected_power({j})={u:.6g} < 0，联盟能力失效")
-        for k in range(self.M):
-            if self.rob_state[k] == TRAVEL:
-                assert self.rob_target[k] >= 0, (
-                    f"r{k} 为 TRAVEL 但 rob_target={self.rob_target[k]}")
         return True
 
     def projected_power(self, j: int) -> float:
@@ -487,8 +494,11 @@ class Simulator:
                         - self.policy(self, k, j_old, t))
                 if not (gain > 0.0):
                     continue
-                # 执行改派：先摘出原联盟/在途，再重派
-                prev_U = self.projected_power(j_old)
+                # 执行改派：先摘出原联盟/在途，再重派。
+                # 反弹快照必须与 _refresh_task_events 的 U_now 同口径
+                # （均不含在途），否则 n_rebound 会把在途支援误报成反弹。
+                # lose 判定仍用 projected_power（含在途，判是否真失守）。
+                prev_U = self._coalition_power(j_old)
                 if st == WORK:
                     self.coalition[j_old].discard(k)
                 else:
@@ -523,6 +533,12 @@ class Simulator:
 
     def _decision_stage(self, idle: List[int], t: float, heap: list) -> List[int]:
         """返回未能指派的智能体列表。"""
+        # GP 终端 nun/nidle 的 O(1) 快照。A/B 由 _compute_scores(T,K,t) 写入；
+        # agent/agent_r/task 必须在此写入，否则这两个终端恒为 0，
+        # 默认模式下训练信号失效（2026-12-01 bug 修复）。
+        self._n_un_cache = self.n_un()
+        self._n_idle_cache = sum(1 for k in range(self.M)
+                                 if self.rob_state[k] == IDLE)
         if self.mode in ("agent", "agent_r"):
             unassigned = []
             # 论文 Algorithm 1 line 5：按能力升序，弱的先挑
@@ -822,8 +838,11 @@ class Simulator:
                 break
             self._reallocate(self.t, heap)
 
-        res.completed_all = all(self.completed)
-        res.makespan = max(self.ct) if res.completed_all else INF
+        # 时限只在循环顶部检查：若最后一个 COMPLETE 发生在 tl 之后，
+        # all(completed) 会让循环直接退出而绕过检查。收尾统一按时钟复核。
+        completed = all(self.completed) and self.t <= time_limit
+        res.completed_all = completed
+        res.makespan = max(self.ct) if completed else INF
         res.ct = list(self.ct)
         res.collab_sizes = list(self.final_coalition)
         done = [abs(self.final_q[j]) for j in range(self.N) if self.completed[j]]
@@ -940,6 +959,14 @@ class Simulator:
         """
         j = self.rob_task[k]
         prev_U = self._coalition_power(j) if j >= 0 else None
+        # 撤离前的作业时段此前漏计，导致 busy/work 统计偏小
+        # （与 _on_complete 的计时口径一致；TRAVEL 抵达路径 dt=0 不受影响）。
+        dt = t - self.rob_last_t[k]
+        if dt > 0:
+            self.rob_busy[k] += dt
+            if self.rob_state[k] == WORK:
+                self.rob_work[k] += dt
+        self.rob_last_t[k] = t
         if j >= 0 and k in self.coalition[j]:
             self.coalition[j].discard(k)
         self.rob_state[k] = BACK
@@ -952,7 +979,6 @@ class Simulator:
         done_t = t + back
         self.rob_arrive_t[k] = done_t
         self.rob_epoch[k] += 1
-        self.rob_last_t[k] = t
         heapq.heappush(heap, Event(done_t, k, -1, REFILL, self.rob_epoch[k]))
         if self.verbose:
             self.log.append(f"  t={t:8.2f} 耗尽 r{k} <- T{j} 返程补给 "
@@ -1110,8 +1136,10 @@ class Simulator:
                 break
             idle = idle + released
 
-        res.completed_all = all(self.completed)
-        res.makespan = max(self.ct) if res.completed_all else INF
+        # 同 _run_realloc：收尾统一复核时钟，防止超限完成被当作按时完成。
+        completed = all(self.completed) and self.t <= time_limit
+        res.completed_all = completed
+        res.makespan = max(self.ct) if completed else INF
         res.ct = list(self.ct)
         res.collab_sizes = list(self.final_coalition)
         done = [abs(self.final_q[j]) for j in range(self.N) if self.completed[j]]

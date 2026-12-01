@@ -93,6 +93,10 @@ class Bank:
         vsize=n<nv         -> bootstrap 抽 n 个验证实例（衡量赢家诅咒）
         """
         cands = self.cands[:k] if k else self.cands[:1]
+        # 没有验证集时无法做冠军选择，直接取训练集顺序最优；
+        # 否则 mean([]) 会 ZeroDivisionError（--n-val 0 是 run_gphh 默认值）。
+        if self.nv <= 0:
+            return self.test_of(cands[0])
         if vsize is None:
             val_idx = list(range(self.ntr, self.ntr + self.nv))
         else:
@@ -147,6 +151,9 @@ def main():
           f"种群 {meta['pop']} 代数 {meta['gen']}，方式 {meta['mode']}")
     print(f"  种子 {len(banks)} 个，每种子的候选（已按训练集适应度升序）"
           f"最少 {n_cand} 个，进化耗时 {meta['elapsed']:.0f}s")
+    if nv == 0:
+        print("  注意：本 dump 无验证集；B 行与两项扫描退化为训练集最优，"
+              "不能用于评价冠军选择。")
 
     # ---------------- 三条参照线 ---------------- #
     orc = [b.oracle() for b in banks]

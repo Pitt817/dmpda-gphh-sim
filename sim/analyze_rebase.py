@@ -93,9 +93,8 @@ def finite_tl(ins):
 
 
 def build_test(meta):
-    """按 dump 的划分重建测试实例（split_seed 0，与 run_gphh 默认一致）。"""
+    """按 dump 的划分重建测试实例；历史 dump 回退 split_seed=0 / 同分布。"""
     ntr, nv, nte = meta["n_train"], meta["n_val"], meta["n_test"]
-    n_pool = ntr + nv + nte
     # 档位从 dump 的 meta 读取；历史 dump 未记录该字段时按默认 S 重建，
     # 保证旧结果可复现。档位只有 S/M/L 三档，均为 GAMMA_RANGES 现成数值。
     gl = meta.get("gamma_level", "S")
@@ -103,10 +102,17 @@ def build_test(meta):
     # 回退 6/50，保证旧结果可复现。
     m_agents = meta.get("m_agents", 6)
     n_tasks = meta.get("n_tasks", 50)
+    # --bigger-test 用 seed 101+ 和独立规模，历史 dump 无字段时回退同分布。
+    if bool(meta.get("bigger_test", False)):
+        tm = meta.get("te_m", 8)
+        tn = meta.get("te_n", 80)
+        return [gen_instance(M=tm, N=tn, abi_var="L", gamma_level=gl,
+                             rho=1.0, seed=s) for s in range(101, 101 + nte)]
+    n_pool = ntr + nv + nte
     pool = [gen_instance(M=m_agents, N=n_tasks, abi_var="L", gamma_level=gl,
                          rho=1.0, seed=s) for s in range(1, n_pool + 1)]
     idx = list(range(n_pool))
-    random.Random(0).shuffle(idx)
+    random.Random(meta.get("split_seed", 0)).shuffle(idx)
     pool = [pool[i] for i in idx]
     return pool[ntr + nv:ntr + nv + nte]
 

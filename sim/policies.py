@@ -96,8 +96,8 @@ def affordable_filter(sim, rob, t, cands):
             if net_rate(sim, j, rob) > EPS and budget_ratio(sim, rob, j, t) >= 1.0]
     if feas:
         return feas
-    return min(cands, key=lambda j: sim.current_demand(j, t))[:0] or \
-        [min(cands, key=lambda j: sim.current_demand(j, t))]
+    # 原写法对 min() 返回的 int 做切片，回退分支必抛 TypeError。
+    return [min(cands, key=lambda j: sim.current_demand(j, t))]
 
 
 # ---------------------------------------------------------------------- #

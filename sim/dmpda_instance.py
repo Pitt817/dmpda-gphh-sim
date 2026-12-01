@@ -202,10 +202,13 @@ def gen_instance(M=10, N=200, abi_var="L", gamma_level="S",
     e_bar = sum(off) / len(off) if off else 0.0
     su = sum(u)
     denom = su - gamma_bar
-    if denom <= 1e-9:
+    # 可行性约束是 Σu > γ_j ∀j，不能用均值 γ̄ 代替：个别火点可能
+    # γ_j > Σu 而 γ̄ 仍小于 Σu，生成物理上永远压不住的实例。
+    max_gamma = max(gamma)
+    if su - max_gamma <= 1e-9:
         raise ValueError(
-            f"不可行实例：Σu={su:.4f} <= γ̄={gamma_bar:.4f}，"
-            f"违反模型约束 6（要求 Σu > γ_j, ∀j）"
+            f"不可行实例：Σu={su:.4f} <= max γ_j={max_gamma:.4f}"
+            f"（γ̄={gamma_bar:.4f}），违反模型约束 6（要求 Σu > γ_j, ∀j）"
         )
     avg_period = (q0 + e_bar * gamma_bar) / denom + e_bar
     lam = 1.0 / (rho * avg_period)
