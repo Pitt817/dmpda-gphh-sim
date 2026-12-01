@@ -35,6 +35,9 @@ REALLOC_ON_DEPLETE = 1
 # 当前架构：single/dual/cogp。评估侧（eval_rule/mspan_vector）据此向
 # Simulator 传 arch，确保 cogp 的 ASH 走智能体级打分路径。
 ARCH = "single"
+# agent_r 的 lose 硬过滤开关（1=模板禁令 / 0=交给 GP）。main 与 run_seed
+# 各设置一次，评估侧 eval_rule / mspan_vector 读它，避免改动所有调用点。
+LOSE_FILTER = 1
 
 
 def tl_of(ins):
@@ -48,7 +51,8 @@ def tl_of(ins):
 def eval_rule(policy, instances, filter_, mode, wait_strategy="stay"):
     """返回（平均 makespan, 全部完成的实例数）。
 
-    Q4 消融开关经模块级 REALLOC_ON_DEPLETE 传入。
+    Q4 消融开关经模块级 REALLOC_ON_DEPLETE 传入；agent_r 的 lose 开关
+    经模块级 LOSE_FILTER 传入，保证评估侧与训练侧口径一致。
     """
     tot, ok = 0.0, 0
     for ins in instances:
@@ -56,7 +60,8 @@ def eval_rule(policy, instances, filter_, mode, wait_strategy="stay"):
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
                             wait_strategy=wait_strategy, arch=ARCH,
-                            realloc_on_deplete=bool(REALLOC_ON_DEPLETE))
+                            realloc_on_deplete=bool(REALLOC_ON_DEPLETE),
+                            lose_filter=bool(LOSE_FILTER))
             r = sim.run(time_limit=tl)
         except DeadlockError:
             tot += tl * 3.0
@@ -77,7 +82,8 @@ def mspan_vector(policy, instances, filter_, mode):
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
                             wait_strategy="stay", arch=ARCH,
-                            realloc_on_deplete=bool(REALLOC_ON_DEPLETE))
+                            realloc_on_deplete=bool(REALLOC_ON_DEPLETE),
+                            lose_filter=bool(LOSE_FILTER))
             r = sim.run(time_limit=tl)
         except DeadlockError:
             out.append(tl * 3.0)
@@ -129,18 +135,19 @@ def paired_t(a, b):
 
 def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
-    global REALLOC_ON_DEPLETE, ARCH
+    global REALLOC_ON_DEPLETE, ARCH, LOSE_FILTER
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
      parsimony, champ_top, dump_top, want_dump, rod,
-     arch, pop_task, pop_assign, selection) = job
+     arch, pop_task, pop_assign, selection, lf) = job
     REALLOC_ON_DEPLETE = rod
     ARCH = arch
+    LOSE_FILTER = lf
     filter_ = FILTERS[filt_name]
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
                      parsimony=parsimony, champ_top=champ_top,
                      realloc_on_deplete=rod, arch=arch,
                      pop_task=pop_task, pop_assign=pop_assign,
-                     selection=selection)
+                     selection=selection, lose_filter=bool(lf))
     g = GPHH(train, test=test, val=val, filter_=filter_, cfg=cfg)
     if arch == "dual":
         res = g.run_dual(verbose=False)
@@ -309,7 +316,7 @@ def parse_src(src: str):
 
 
 def main():
-    global REALLOC_ON_DEPLETE
+    global REALLOC_ON_DEPLETE, LOSE_FILTER
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="小规模冒烟测试")
     ap.add_argument("--seeds", type=int, default=1,
@@ -358,6 +365,11 @@ def main():
     ap.add_argument("--realloc-on-deplete", type=int, default=1,
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
+    ap.add_argument("--lose-filter", type=int, default=0,
+                    choices=[0, 1],
+                    help="agent_r 的 lose 硬过滤：1=模板禁止『抽走会失守』的改派"
+                         "（历史语义，用于复现旧结果）；0=去掉禁令，把 lose 交给 "
+                         "GP 的 _t_lose 终端 + gain>0 自行学习（默认）")
     ap.add_argument("--filter", default="feasible",
                     choices=["none", "feasible", "cluster+feasible"])
     ap.add_argument("--gamma-level", default="S",
@@ -374,6 +386,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     REALLOC_ON_DEPLETE = args.realloc_on_deplete
+    LOSE_FILTER = args.lose_filter
 
     quick = args.quick
     # 训练 / 测试默认**同分布、不同种子**，否则"泛化差距"里混入了分布偏移，
@@ -431,6 +444,9 @@ def main():
     print(f"  种群 {pop}，代数 {gen}，决策方式 {mode_name}，架构 {arch_name}，"
           f"过滤器 {args.filter}，"
           f"DEPLETE 重排 {'开' if args.realloc_on_deplete else '关'}")
+    if args.mode == "agent_r":
+        print(f"  agent_r lose 硬过滤："
+              f"{'开（模板禁令，旧语义）' if args.lose_filter else '关（交给 GP 的 lose 终端 + gain>0）'}")
     print(f"  冠军选择 {'开启（验证集挑冠军）' if val else '关闭（直接取训练集最优）'}，"
           f"简约压力 parsimony = {args.parsimony}")
     if val and len(val) < 0.5 * len(train):
@@ -465,7 +481,8 @@ def main():
              args.mode, args.filter, pop, gen, args.parsimony,
              args.champ_top, args.dump_top, bool(args.dump),
              args.realloc_on_deplete,
-             args.arch, pop_task, pop_assign, args.selection)
+             args.arch, pop_task, pop_assign, args.selection,
+             args.lose_filter)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -512,6 +529,7 @@ def main():
                      "m_agents": tr_m, "n_tasks": tr_n,
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
+                     "lose_filter": args.lose_filter,
                      "elapsed": el},
             "baselines": {k: {"train": v[0], "test": v[1]}
                           for k, v in baselines.items()},

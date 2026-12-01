@@ -111,7 +111,7 @@ def build_test(meta):
     return pool[ntr + nv:ntr + nv + nte]
 
 
-def compute_baseline(filt, mode, rod, test):
+def compute_baseline(filt, mode, rod, test, lf=True):
     """在统一有限口径下重跑 9 条手工规则，避免 dump 基线的 INF 污染。"""
     best_name, best_v = None, float("inf")
     for name, pol in POLICIES.items():
@@ -120,7 +120,8 @@ def compute_baseline(filt, mode, rod, test):
             tl = finite_tl(ins)
             try:
                 sim = Simulator(ins, pol, filter_=filt, mode=mode,
-                                wait_strategy="stay", realloc_on_deplete=rod)
+                                wait_strategy="stay", realloc_on_deplete=rod,
+                                lose_filter=lf)
                 res = sim.run(time_limit=tl)
                 tot += res.makespan if res.completed_all else tl * 3.0
             except DeadlockError:
@@ -137,6 +138,8 @@ def recompute(path):
     meta = d["meta"]
     mode = meta["mode"]
     rod = bool(meta.get("realloc_on_deplete", 1))
+    # agent_r 的 lose 开关：历史 dump 无该字段时回退 1（旧语义），保证可复现。
+    lf = bool(meta.get("lose_filter", 1))
     filt = FILTERS[meta.get("filter", "feasible")]
     test = build_test(meta)
     vals, oks, seeds = [], [], []
@@ -158,7 +161,7 @@ def recompute(path):
             try:
                 sim = Simulator(ins, pol, filter_=filt, mode=mode,
                                 wait_strategy="stay", arch=arch,
-                                realloc_on_deplete=rod)
+                                realloc_on_deplete=rod, lose_filter=lf)
                 res = sim.run(time_limit=tl)
                 if res.completed_all:
                     ok += 1
@@ -170,7 +173,7 @@ def recompute(path):
         vals.append(tot / len(test))
         oks.append(ok)
         seeds.append(r["seed"])
-    best_name, best_test = compute_baseline(filt, mode, rod, test)
+    best_name, best_test = compute_baseline(filt, mode, rod, test, lf)
     return {"mode": mode, "pop": meta["pop"], "gen": meta["gen"],
             "seeds": seeds, "vals": vals, "oks": oks, "n_test": len(test),
             "raw_fte": [r["fte_tb"] for r in d["runs"]], "path": path,

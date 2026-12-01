@@ -143,12 +143,17 @@ class Simulator:
                "agent_r" = agent + 受控局部改派（新火点出现时不一刀切锁在役者）
     wait_strategy : "stay"（能力不足时原地等待支援，论文一致）
                     "release"（能力不足时放弃并释放）
+    lose_filter  : agent_r 的 lose 硬过滤开关（默认 True = 旧行为）。
+                   True  = 模板直接禁止"抽走 k 会让原火点失守"的改派；
+                   False = 不设禁令，把 lose 交给 GP 的 _t_lose 终端，
+                           由 gain > 0 独自决定是否改派。
     """
 
     def __init__(self, ins, policy: Callable, filter_: Optional[Callable] = None,
                  mode: str = "agent", verbose: bool = False,
                  wait_strategy: str = "stay", phi: int = 10,
-                 realloc_on_deplete: bool = True, arch: str = "single"):
+                 realloc_on_deplete: bool = True, arch: str = "single",
+                 lose_filter: bool = True):
         self.ins = ins
         # 三种架构，单树/旧双树路径一行不动：
         #   single: policy = (sim,k,j,t)->float
@@ -175,6 +180,9 @@ class Simulator:
         self.phi = phi
         # Q4 消融开关：DEPLETE 撤离是否触发全量重分配（仅 mode A/B 生效）
         self.realloc_on_deplete = realloc_on_deplete
+        # agent_r：lose 硬过滤开关。True 保持历史语义（模板禁令），
+        # False 把"抽走是否失守"降为 GP 输入特征，让 GP 自己学何时改派。
+        self.lose_filter = lose_filter
 
         N, M = ins.N, ins.M
         self.N, self.M = N, M
@@ -442,7 +450,9 @@ class Simulator:
         只对「抽走后原火点不失守」且「改派净收益 > 0」的在役者改派。
         三道隔离保证不触发 A 模式的全量洗牌正反馈：
           1. 非全量：只针对 new_tasks_since_decision 里的新火点；
-          2. lose 硬过滤：抽走 k 后原联盟 U−u_k ≤ γ 的直接跳过；
+          2. lose 硬过滤（lose_filter=True 时启用）：抽走 k 后原联盟
+             U−u_k ≤ γ 的直接跳过；开关关闭时不设模板禁令，该信息由
+             GP 的 lose 终端（gp_core._t_lose）作为输入特征提供；
           3. 收益门槛：f(k,j_new,t) − f(k,j_old,t) > 0 才改（无人为阈值）。
         """
         targets = [j for j in self.new_tasks_since_decision
@@ -466,9 +476,11 @@ class Simulator:
                 j_old = self.rob_task[k]
                 if j_old < 0 or self.completed[j_old]:
                     continue
-                # 隔离 2：抽走 k 会让原火点失守 → 跳过
-                if (self.projected_power(j_old) - self.ins.u[k]
-                        <= self.ins.gamma[j_old] + EPS):
+                # 隔离 2（可由 --lose-filter 关闭）：抽走 k 会让原火点失守 → 跳过。
+                # 关闭时不做模板禁令，lose 交给 GP 终端，由 gain > 0 独自决定。
+                lose = (self.projected_power(j_old) - self.ins.u[k]
+                        <= self.ins.gamma[j_old] + EPS)
+                if self.lose_filter and lose:
                     continue
                 # 隔离 3：改派净收益（同一棵树换 j 调用，终端语义自动切换）
                 gain = (self.policy(self, k, j_new, t)
@@ -1121,10 +1133,12 @@ class Simulator:
 
 def makespan(ins, policy, filter_=None, mode="agent",
              wait_strategy="stay", verbose=False,
-             realloc_on_deplete=True, arch="single") -> Tuple[float, SimResult]:
+             realloc_on_deplete=True, arch="single",
+             lose_filter=True) -> Tuple[float, SimResult]:
     """便捷入口。"""
     sim = Simulator(ins, policy, filter_=filter_, mode=mode,
                     wait_strategy=wait_strategy, verbose=verbose,
-                    realloc_on_deplete=realloc_on_deplete, arch=arch)
+                    realloc_on_deplete=realloc_on_deplete, arch=arch,
+                    lose_filter=lose_filter)
     res = sim.run()
     return res.makespan, res

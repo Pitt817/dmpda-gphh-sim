@@ -50,6 +50,9 @@ class GPHHConfig:
     # "tournament" 沿用既有锦标赛；"lexicase" 按随机排列的逐实例表现过滤。
     # 论文用 Lexicase，这里做成开关以便与之前的双树结果做受控对比。
     selection: str = "tournament"
+    # agent_r 的 lose 硬过滤开关：True=模板禁令（历史语义），
+    # False=交给 GP 的 lose 终端 + gain>0。由 CLI --lose-filter 控制。
+    lose_filter: bool = True
 
 
 @dataclass
@@ -103,7 +106,8 @@ class GPHH:
                 sim = Simulator(ins, policy, filter_=self.filter_,
                                 mode=self.cfg.mode,
                                 wait_strategy=self.cfg.wait_strategy,
-                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete))
+                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
+                                lose_filter=bool(self.cfg.lose_filter))
                 res = sim.run(time_limit=tl)
             except DeadlockError:
                 total += tl * 3.0
@@ -135,7 +139,8 @@ class GPHH:
             try:
                 sim = Simulator(ins, (polP, polA), filter_=self.filter_,
                                 mode="A", wait_strategy=self.cfg.wait_strategy,
-                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete))
+                                realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
+                                lose_filter=bool(self.cfg.lose_filter))
                 res = sim.run(time_limit=tl)
             except DeadlockError:
                 total += tl * 3.0
@@ -175,7 +180,8 @@ class GPHH:
                 sim = Simulator(ins, policy, filter_=self.filter_,
                                 mode="A", wait_strategy=self.cfg.wait_strategy,
                                 realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
-                                arch=arch)
+                                arch=arch,
+                                lose_filter=bool(self.cfg.lose_filter))
                 res = sim.run(time_limit=tl)
                 val = res.makespan if res.completed_all else tl * 3.0
             except DeadlockError:
