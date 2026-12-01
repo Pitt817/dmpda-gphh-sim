@@ -99,7 +99,11 @@ def build_test(meta):
     # 档位从 dump 的 meta 读取；历史 dump 未记录该字段时按默认 S 重建，
     # 保证旧结果可复现。档位只有 S/M/L 三档，均为 GAMMA_RANGES 现成数值。
     gl = meta.get("gamma_level", "S")
-    pool = [gen_instance(M=6, N=50, abi_var="L", gamma_level=gl,
+    # 自定义规模（如 L 档小规模重训）从 meta 读取；历史 dump 无字段时
+    # 回退 6/50，保证旧结果可复现。
+    m_agents = meta.get("m_agents", 6)
+    n_tasks = meta.get("n_tasks", 50)
+    pool = [gen_instance(M=m_agents, N=n_tasks, abi_var="L", gamma_level=gl,
                          rho=1.0, seed=s) for s in range(1, n_pool + 1)]
     idx = list(range(n_pool))
     random.Random(0).shuffle(idx)

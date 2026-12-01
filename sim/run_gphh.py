@@ -365,6 +365,12 @@ def main():
                     help="火势增长率档位，直接选用 dmpda_instance.GAMMA_RANGES "
                          "现成三档（不改数值）：S=U[.01,.02] / M=U[.02,.05] / "
                          "L=U[.05,.08]。档位越高，越多火点需要 >=2 人联盟压制")
+    ap.add_argument("--m-agents", type=int, default=None,
+                    help="智能体数 M（默认 6，--quick 时 5）。"
+                         "L 档需更大 M 才能在有限 tl 内扑完")
+    ap.add_argument("--n-tasks", type=int, default=None,
+                    help="火点数 N（默认 50，--quick 时 30）。"
+                         "小规模重训可缩小 N")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     REALLOC_ON_DEPLETE = args.realloc_on_deplete
@@ -372,7 +378,8 @@ def main():
     quick = args.quick
     # 训练 / 测试默认**同分布、不同种子**，否则"泛化差距"里混入了分布偏移，
     # 无法判断是过拟合还是跨规模外推失败。加 --bigger-test 才做跨规模外推。
-    tr_m, tr_n = (5, 30) if quick else (6, 50)
+    tr_m = args.m_agents or (5 if quick else 6)
+    tr_n = args.n_tasks or (30 if quick else 50)
     if args.bigger_test:
         te_m, te_n = (6, 40) if quick else (8, 80)
     else:
@@ -411,7 +418,7 @@ def main():
     print(f"  训练实例 {len(train)} 个 (M={tr_m}, N={tr_n})，"
           f"验证实例 {len(val) if val else 0} 个，"
           f"测试实例 {len(test)} 个 (M={te_m}, N={te_n})，"
-          f"γ 档 {args.gamma_level}")
+          f"γ 档 {args.gamma_level}，M/N={'自定义' if (args.m_agents or args.n_tasks) else '默认'}")
     mode_name = {"agent": "方式一 智能体触发",
                  "agent_r": "方式一 + 受控局部改派",
                  "task": "方式二 任务触发",
@@ -502,6 +509,7 @@ def main():
                      "pop_assign": pop_assign if args.arch in ("dual", "cogp") else None,
                      "filter": args.filter, "parsimony": args.parsimony,
                      "gamma_level": args.gamma_level,
+                     "m_agents": tr_m, "n_tasks": tr_n,
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
                      "elapsed": el},
