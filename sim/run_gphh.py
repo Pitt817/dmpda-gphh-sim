@@ -386,6 +386,11 @@ def main():
     ap.add_argument("--n-tasks", type=int, default=None,
                     help="火点数 N（默认 50，--quick 时 30）。"
                          "小规模重训可缩小 N")
+    ap.add_argument("--abi-var", default="L", choices=["L", "S"],
+                    help="智能体灭火速率方差档位，直接选用 "
+                         "dmpda_instance.ABILITY_VARIANCE 现成两档（不改数值）："
+                         "L=σ0.0175（历史默认）/ S=σ0.0035。S 档最强的单人 u≈0.04，"
+                         "配合 γ=M/L 档可造出真实合作压力")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     REALLOC_ON_DEPLETE = args.realloc_on_deplete
@@ -411,7 +416,7 @@ def main():
 
     n_val = max(0, args.n_val)
     n_pool = args.n_train + args.n_test + n_val
-    pool = [gen_instance(M=tr_m, N=tr_n, abi_var="L",
+    pool = [gen_instance(M=tr_m, N=tr_n, abi_var=args.abi_var,
                          gamma_level=args.gamma_level,
                          rho=1.0, seed=s) for s in range(1, n_pool + 1)]
     idx = list(range(n_pool))
@@ -420,7 +425,7 @@ def main():
     train = pool[:args.n_train]
     val = pool[args.n_train:args.n_train + n_val] if n_val else None
     if args.bigger_test:
-        test = [gen_instance(M=te_m, N=te_n, abi_var="L",
+        test = [gen_instance(M=te_m, N=te_n, abi_var=args.abi_var,
                              gamma_level=args.gamma_level,
                              rho=1.0, seed=s)
                 for s in range(101, 101 + args.n_test)]
@@ -529,6 +534,7 @@ def main():
                      "pop_assign": pop_assign if args.arch in ("dual", "cogp") else None,
                      "filter": args.filter, "parsimony": args.parsimony,
                      "gamma_level": args.gamma_level,
+                     "abi_var": args.abi_var,
                      "m_agents": tr_m, "n_tasks": tr_n,
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,

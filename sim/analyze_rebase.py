@@ -98,6 +98,9 @@ def build_test(meta):
     # 档位从 dump 的 meta 读取；历史 dump 未记录该字段时按默认 S 重建，
     # 保证旧结果可复现。档位只有 S/M/L 三档，均为 GAMMA_RANGES 现成数值。
     gl = meta.get("gamma_level", "S")
+    # 智能体方差档位从 meta 读取；历史 dump 无字段时回退 L（旧默认），
+    # 保证旧结果可复现。
+    av = meta.get("abi_var", "L")
     # 自定义规模（如 L 档小规模重训）从 meta 读取；历史 dump 无字段时
     # 回退 6/50，保证旧结果可复现。
     m_agents = meta.get("m_agents", 6)
@@ -106,10 +109,10 @@ def build_test(meta):
     if bool(meta.get("bigger_test", False)):
         tm = meta.get("te_m", 8)
         tn = meta.get("te_n", 80)
-        return [gen_instance(M=tm, N=tn, abi_var="L", gamma_level=gl,
+        return [gen_instance(M=tm, N=tn, abi_var=av, gamma_level=gl,
                              rho=1.0, seed=s) for s in range(101, 101 + nte)]
     n_pool = ntr + nv + nte
-    pool = [gen_instance(M=m_agents, N=n_tasks, abi_var="L", gamma_level=gl,
+    pool = [gen_instance(M=m_agents, N=n_tasks, abi_var=av, gamma_level=gl,
                          rho=1.0, seed=s) for s in range(1, n_pool + 1)]
     idx = list(range(n_pool))
     random.Random(meta.get("split_seed", 0)).shuffle(idx)
