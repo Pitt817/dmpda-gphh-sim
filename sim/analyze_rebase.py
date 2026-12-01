@@ -96,7 +96,10 @@ def build_test(meta):
     """按 dump 的划分重建测试实例（split_seed 0，与 run_gphh 默认一致）。"""
     ntr, nv, nte = meta["n_train"], meta["n_val"], meta["n_test"]
     n_pool = ntr + nv + nte
-    pool = [gen_instance(M=6, N=50, abi_var="L", gamma_level="S",
+    # 档位从 dump 的 meta 读取；历史 dump 未记录该字段时按默认 S 重建，
+    # 保证旧结果可复现。档位只有 S/M/L 三档，均为 GAMMA_RANGES 现成数值。
+    gl = meta.get("gamma_level", "S")
+    pool = [gen_instance(M=6, N=50, abi_var="L", gamma_level=gl,
                          rho=1.0, seed=s) for s in range(1, n_pool + 1)]
     idx = list(range(n_pool))
     random.Random(0).shuffle(idx)

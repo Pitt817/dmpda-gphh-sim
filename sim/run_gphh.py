@@ -360,6 +360,11 @@ def main():
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
     ap.add_argument("--filter", default="feasible",
                     choices=["none", "feasible", "cluster+feasible"])
+    ap.add_argument("--gamma-level", default="S",
+                    choices=["S", "M", "L"],
+                    help="火势增长率档位，直接选用 dmpda_instance.GAMMA_RANGES "
+                         "现成三档（不改数值）：S=U[.01,.02] / M=U[.02,.05] / "
+                         "L=U[.05,.08]。档位越高，越多火点需要 >=2 人联盟压制")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     REALLOC_ON_DEPLETE = args.realloc_on_deplete
@@ -383,7 +388,8 @@ def main():
 
     n_val = max(0, args.n_val)
     n_pool = args.n_train + args.n_test + n_val
-    pool = [gen_instance(M=tr_m, N=tr_n, abi_var="L", gamma_level="S",
+    pool = [gen_instance(M=tr_m, N=tr_n, abi_var="L",
+                         gamma_level=args.gamma_level,
                          rho=1.0, seed=s) for s in range(1, n_pool + 1)]
     idx = list(range(n_pool))
     random.Random(args.split_seed).shuffle(idx)
@@ -391,7 +397,8 @@ def main():
     train = pool[:args.n_train]
     val = pool[args.n_train:args.n_train + n_val] if n_val else None
     if args.bigger_test:
-        test = [gen_instance(M=te_m, N=te_n, abi_var="L", gamma_level="S",
+        test = [gen_instance(M=te_m, N=te_n, abi_var="L",
+                             gamma_level=args.gamma_level,
                              rho=1.0, seed=s)
                 for s in range(101, 101 + args.n_test)]
     else:
@@ -403,7 +410,8 @@ def main():
     print("=" * 78)
     print(f"  训练实例 {len(train)} 个 (M={tr_m}, N={tr_n})，"
           f"验证实例 {len(val) if val else 0} 个，"
-          f"测试实例 {len(test)} 个 (M={te_m}, N={te_n})")
+          f"测试实例 {len(test)} 个 (M={te_m}, N={te_n})，"
+          f"γ 档 {args.gamma_level}")
     mode_name = {"agent": "方式一 智能体触发",
                  "agent_r": "方式一 + 受控局部改派",
                  "task": "方式二 任务触发",
@@ -493,6 +501,7 @@ def main():
                      "pop_task": pop_task if args.arch in ("dual", "cogp") else None,
                      "pop_assign": pop_assign if args.arch in ("dual", "cogp") else None,
                      "filter": args.filter, "parsimony": args.parsimony,
+                     "gamma_level": args.gamma_level,
                      "champ_top": args.champ_top, "seeds": args.seeds,
                      "realloc_on_deplete": args.realloc_on_deplete,
                      "elapsed": el},

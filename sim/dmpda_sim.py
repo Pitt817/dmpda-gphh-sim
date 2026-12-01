@@ -91,6 +91,7 @@ STATE_NAME = {IDLE: "待命", TRAVEL: "前往", WORK: "作业",
 
 INF = float("inf")
 EPS = 1e-12
+PENDING_TOL = 1e-9        # pending_u 负值容差（浮点增量累积），超出即判为状态不一致
 
 
 class DeadlockError(RuntimeError):
@@ -253,6 +254,31 @@ class Simulator:
         if tgt >= 0:
             self.pending_u[tgt] -= self.ins.u[k]
             self.rob_target[k] = -1
+            # 自检断言：扣减后不得为负。负值意味着有派工路径只调用了本函数
+            # 扣减、却没有在 _dispatch/_redispatch 里登记过在途能力——
+            # 正是 2026-12-01 修复的 _dispatch 漏加 pending_u 那类 bug。
+            assert self.pending_u[tgt] >= -PENDING_TOL, (
+                f"pending_u[{tgt}]={self.pending_u[tgt]:.6g} < 0："
+                f"r{k} 扣减的在途能力未登记，检查 _dispatch / _redispatch "
+                f"是否漏了 pending_u[j] += u[k]")
+
+    def check_invariants(self) -> bool:
+        """自检：pending_u / projected_power 非负，TRAVEL 智能体必有在途目标。
+
+        正常训练路径由 _clear_target 的即时断言兜底；本方法供端到端回归
+        在仿真结束后对全量状态做一次完整校验。
+        """
+        for j in range(self.N):
+            assert self.pending_u[j] >= -PENDING_TOL, (
+                f"pending_u[{j}]={self.pending_u[j]:.6g} < 0")
+            u = self.projected_power(j)
+            assert u >= -PENDING_TOL, (
+                f"projected_power({j})={u:.6g} < 0，联盟能力失效")
+        for k in range(self.M):
+            if self.rob_state[k] == TRAVEL:
+                assert self.rob_target[k] >= 0, (
+                    f"r{k} 为 TRAVEL 但 rob_target={self.rob_target[k]}")
+        return True
 
     def projected_power(self, j: int) -> float:
         """含在途智能体的预期联盟能力。"""
@@ -474,6 +500,9 @@ class Simulator:
         self.rob_arrive_t[k] = arrive_t
         self.rob_epoch[k] += 1
         self.rob_last_t[k] = t
+        # 登记在途能力，与 _on_arrive -> _clear_target 的扣减严格配对。
+        # 漏掉这一行会让 pending_u 只减不加变负，projected_power 被抵消成 0。
+        self.pending_u[j] += self.ins.u[k]
         heapq.heappush(heap, Event(arrive_t, k, j, ARRIVE, self.rob_epoch[k]))
         if self.verbose:
             self.log.append(f"  t={t:8.2f} 派工 r{k} -> T{j} "
@@ -795,6 +824,9 @@ class Simulator:
         res.n_realloc = self.n_realloc
         res.robot_busy_time = list(self.rob_busy)
         res.robot_work_time = list(self.rob_work)
+        # 仿真收尾自检：pending_u / projected_power 非负、TRAVEL 必有目标。
+        # 任何派工路径漏登记在途能力都会在这里被抓到，而不是污染适应度。
+        self.check_invariants()
         res.log = self.log
         return res
 
@@ -1080,6 +1112,9 @@ class Simulator:
         res.n_redirect = self.n_redirect
         res.robot_busy_time = list(self.rob_busy)
         res.robot_work_time = list(self.rob_work)
+        # 仿真收尾自检：pending_u / projected_power 非负、TRAVEL 必有目标。
+        # 任何派工路径漏登记在途能力都会在这里被抓到，而不是污染适应度。
+        self.check_invariants()
         res.log = self.log
         return res
 
