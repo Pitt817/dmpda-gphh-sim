@@ -145,11 +145,12 @@ def run_seed(job):
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
      parsimony, champ_top, dump_top, want_dump, rod,
      arch, pop_task, pop_assign, selection, lf, gap_sym, term_set,
-     term_extra, term_drop) = job
+     term_extra, term_drop, rel_sym) = job
     REALLOC_ON_DEPLETE = rod
     ARCH = arch
     LOSE_FILTER = lf
     gp.GAP_SYM = gap_sym
+    gp.REL_SYM = rel_sym
     TERM_SET = gp.TERM_SET = term_set
     gp.TERM_EXTRA = term_extra
     gp.TERM_DROP = term_drop
@@ -381,8 +382,11 @@ def main():
     ap.add_argument("--realloc-on-deplete", type=int, default=1,
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
-    ap.add_argument("--term-set", default="base", choices=["base", "sustain"],
-                    help="终端集：base=历史 18 个（默认）；sustain=加 t_rem/work_dur/cover/refill_cost")
+    ap.add_argument("--term-set", default="base",
+                    choices=["base", "sustain", "sustain3"],
+                    help="终端集：base=历史 18 个（默认）；"
+                         "sustain=加 4 个（历史兼容）；"
+                         "sustain3=加 t_rem/cover/refill_cost 三个（去掉冗余 work_dur）")
     ap.add_argument("--term-extra", default="",
                     help="逗号分隔的追加终端（如 t_rem,cover），叠加在 --term-set 之上")
     ap.add_argument("--term-drop", default="",
@@ -390,6 +394,9 @@ def main():
     ap.add_argument("--gap-sym", type=int, default=0, choices=[0, 1],
                     help="gap 终端口径：0=旧口径（默认，历史可复现）；"
                          "1=自排除（评估 j==rob_task[k] 时扣 u_k，改派两侧对称）")
+    ap.add_argument("--rel-sym", type=int, default=0, choices=[0, 1],
+                    help="rel/work_dur 口径：0=旧口径（默认，历史可复现，k 在途时 u_k 双计）；"
+                         "1=自排除（j==rob_task[k] 时扣一次 u_k，修复双计）")
     ap.add_argument("--lose-filter", type=int, default=0,
                     choices=[0, 1],
                     help="agent_r 的 lose 硬过滤：1=模板禁止『抽走会失守』的改派"
@@ -419,6 +426,7 @@ def main():
     LOSE_FILTER = args.lose_filter
     GAP_SYM = args.gap_sym
     gp.GAP_SYM = args.gap_sym
+    gp.REL_SYM = args.rel_sym
     TERM_SET = gp.TERM_SET = args.term_set
     term_extra = tuple(x.strip() for x in args.term_extra.split(",") if x.strip())
     term_drop = tuple(x.strip() for x in args.term_drop.split(",") if x.strip())
@@ -526,7 +534,7 @@ def main():
              args.realloc_on_deplete,
              args.arch, pop_task, pop_assign, args.selection,
              args.lose_filter, args.gap_sym, args.term_set,
-             term_extra, term_drop)
+             term_extra, term_drop, args.rel_sym)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -576,6 +584,7 @@ def main():
                      "realloc_on_deplete": args.realloc_on_deplete,
                      "lose_filter": args.lose_filter,
                      "gap_sym": args.gap_sym,
+                     "rel_sym": args.rel_sym,
                      "term_set": args.term_set,
                      "term_extra": list(term_extra),
                      "term_drop": list(term_drop),

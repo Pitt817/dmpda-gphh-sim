@@ -104,7 +104,7 @@ def _t_rel(sim, k, j, t):
     tt = sim.travel_time(k, j)
     arrive = t + tt
     q = sim.current_demand(j, arrive)
-    U = sim.projected_power(j) + sim.ins.u[k]
+    U = _u_plus_with_self(sim, k, j)
     g = sim.ins.gamma[j]
     if U - g <= 1e-12:
         return 1e9
@@ -120,6 +120,25 @@ def _t_csz(sim, k, j, t):
 # u_k，使"留守 vs 改派"两侧都不含 k 自身能力。
 # main / run_seed 各设置一次，终端函数读它，避免改动所有 policy 调用点。
 GAP_SYM = 0
+
+# rel/work_dur 自排除口径开关（2026-12-05，终端语义验证 A 项）。
+# 0=旧口径（默认，历史 dump 逐位可复现）；1=自排除：当 j==rob_task[k] 时，
+# projected_power(j) 已含在途 u_k，分母再加 u_k 会双计，须扣掉一次。
+# 与 GAP_SYM 同模式，main/run_seed 各设置一次，终端函数读它。
+REL_SYM = 0
+
+
+def _u_plus_with_self(sim, k, j):
+    """k 加入火点 j 后的联盟能力 U⁺，按 REL_SYM 口径处理自排除。
+
+    projected_power(j) 已含在途：若 k 正前往 j（rob_task[k]==j），
+    其中已包含 u_k。旧口径再加 u_k 会把 k 算两次；自排除口径扣掉一次，
+    使"留守 vs 改派"两侧的能力尺子对称（与 gap_sym 同类修复）。
+    """
+    U = sim.projected_power(j) + sim.ins.u[k]
+    if REL_SYM and k >= 0 and sim.rob_task[k] == j:
+        U -= sim.ins.u[k]
+    return U
 
 # 终端集口径开关（2026-12-05，E5 方案）："base"=历史 18 终端（默认，
 # 逐位可复现）；"sustain"=base + 4 个可持续终端。与 GAP_SYM 同模式，
@@ -274,7 +293,7 @@ def _t_workdur(sim, k, j, t):
     """
     tt = sim.travel_time(k, j)
     q = sim.current_demand(j, t + tt)
-    U = sim.projected_power(j) + sim.ins.u[k]
+    U = _u_plus_with_self(sim, k, j)
     net = U - sim.ins.gamma[j]
     if net <= 1e-12:
         return 1e9
@@ -371,6 +390,10 @@ def active_term_names():
     names = list(TERM_NAMES)
     if TERM_SET == "sustain":
         names += [n for n in SUSTAIN_TERM_NAMES if n not in names]
+    if TERM_SET == "sustain3":
+        # 语义验证发现 work_dur == rel − tt（冗余），去掉它，只留 3 个
+        names += [n for n in SUSTAIN_TERM_NAMES
+                  if n != "work_dur" and n not in names]
     if TERM_EXTRA:
         names += [n for n in TERM_EXTRA if n not in names]
     if TERM_DROP:
