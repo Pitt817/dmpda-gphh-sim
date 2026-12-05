@@ -41,6 +41,9 @@ LOSE_FILTER = 1
 # gap 终端口径开关（1=自排除，0=旧口径）。main 与 run_seed 各设置一次，
 # gp_core._t_gap 读它；0 为默认，保证历史 dump 结果逐位可复现。
 GAP_SYM = 0
+# 终端集口径："base"=历史 18 终端 / "sustain"=加 4 个可持续终端。
+# main 与 run_seed 各设置一次，gp_core.active_term_names 读它；base 为默认。
+TERM_SET = "base"
 
 
 def tl_of(ins):
@@ -138,14 +141,18 @@ def paired_t(a, b):
 
 def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
-    global REALLOC_ON_DEPLETE, ARCH, LOSE_FILTER, GAP_SYM
+    global REALLOC_ON_DEPLETE, ARCH, LOSE_FILTER, GAP_SYM, TERM_SET
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
      parsimony, champ_top, dump_top, want_dump, rod,
-     arch, pop_task, pop_assign, selection, lf, gap_sym) = job
+     arch, pop_task, pop_assign, selection, lf, gap_sym, term_set,
+     term_extra, term_drop) = job
     REALLOC_ON_DEPLETE = rod
     ARCH = arch
     LOSE_FILTER = lf
     gp.GAP_SYM = gap_sym
+    TERM_SET = gp.TERM_SET = term_set
+    gp.TERM_EXTRA = term_extra
+    gp.TERM_DROP = term_drop
     filter_ = FILTERS[filt_name]
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
                      parsimony=parsimony, champ_top=champ_top,
@@ -312,7 +319,9 @@ def _pack_cogp(sd, res, train, test, val, allins, filter_, mode,
 def parse_src(src: str):
     """把 gp.to_source 形式的前缀表达式还原成树，用于跨进程传回的 rule 字符串。"""
     ns = {}
-    for n in gp.TERM_NAMES:
+    # 用全部已注册终端（含 sustain 新增），否则 sustain 树的 best_src
+    # 在主程序末尾复算时会 NameError。
+    for n in gp.TERMINALS:
         ns[n] = (n,)
     for op in gp.FUNCS:
         ns[op] = (lambda o: (lambda *a: (o,) + a))(op)
@@ -320,7 +329,7 @@ def parse_src(src: str):
 
 
 def main():
-    global REALLOC_ON_DEPLETE, LOSE_FILTER
+    global REALLOC_ON_DEPLETE, LOSE_FILTER, GAP_SYM, TERM_SET
     # TODO(P0, 2026-12-01 暂缓)：这里漏了 global ARCH 与 ARCH = args.arch。
     # 多进程时父进程 ARCH 仍是 "single"，dual/cogp 收尾 eval_rule 把 tuple
     # policy 交给 Simulator 会抛 TypeError。只影响 dual/cogp，用户决定暂缓。
@@ -372,6 +381,12 @@ def main():
     ap.add_argument("--realloc-on-deplete", type=int, default=1,
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
+    ap.add_argument("--term-set", default="base", choices=["base", "sustain"],
+                    help="终端集：base=历史 18 个（默认）；sustain=加 t_rem/work_dur/cover/refill_cost")
+    ap.add_argument("--term-extra", default="",
+                    help="逗号分隔的追加终端（如 t_rem,cover），叠加在 --term-set 之上")
+    ap.add_argument("--term-drop", default="",
+                    help="逗号分隔的删除终端（如 grem、ontask,busy,aband,lose,prog）")
     ap.add_argument("--gap-sym", type=int, default=0, choices=[0, 1],
                     help="gap 终端口径：0=旧口径（默认，历史可复现）；"
                          "1=自排除（评估 j==rob_task[k] 时扣 u_k，改派两侧对称）")
@@ -404,6 +419,14 @@ def main():
     LOSE_FILTER = args.lose_filter
     GAP_SYM = args.gap_sym
     gp.GAP_SYM = args.gap_sym
+    TERM_SET = gp.TERM_SET = args.term_set
+    term_extra = tuple(x.strip() for x in args.term_extra.split(",") if x.strip())
+    term_drop = tuple(x.strip() for x in args.term_drop.split(",") if x.strip())
+    for n in term_extra + term_drop:
+        if n not in gp.TERMINALS:
+            raise SystemExit(f"未知终端名 {n!r}；可用：{', '.join(gp.TERMINALS)}")
+    gp.TERM_EXTRA = term_extra
+    gp.TERM_DROP = term_drop
 
     quick = args.quick
     # 训练 / 测试默认**同分布、不同种子**，否则"泛化差距"里混入了分布偏移，
@@ -471,7 +494,8 @@ def main():
     if val and len(val) < 0.5 * len(train):
         print(f"  ⚠ 验证集 {len(val)} 个 < 训练集的一半：实测此时冠军选择会退化"
               f"结果大概率比直接用训练集最优更差，仅供对照。")
-    print(f"  终端集 {len(gp.TERMINALS)} 个，算子集 {len(gp.FUNCS)} 个"
+    print(f"  终端集 {args.term_set}（生效 {len(gp.active_term_names())} 个："
+          f"{', '.join(gp.active_term_names())}），算子集 {len(gp.FUNCS)} 个"
           f"（{', '.join(gp.FUNCS)}，无条件分支）")
 
     # ---------------- 基线 ---------------- #
@@ -501,7 +525,8 @@ def main():
              args.champ_top, args.dump_top, bool(args.dump),
              args.realloc_on_deplete,
              args.arch, pop_task, pop_assign, args.selection,
-             args.lose_filter, args.gap_sym)
+             args.lose_filter, args.gap_sym, args.term_set,
+             term_extra, term_drop)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -551,6 +576,10 @@ def main():
                      "realloc_on_deplete": args.realloc_on_deplete,
                      "lose_filter": args.lose_filter,
                      "gap_sym": args.gap_sym,
+                     "term_set": args.term_set,
+                     "term_extra": list(term_extra),
+                     "term_drop": list(term_drop),
+                     "n_terms_effective": len(gp.active_term_names()),
                      # 离线复算必须知道划分与测试集规模，否则会静默重建
                      # 一个和训练时不同的测试集（2026-12-01 bug 修复）。
                      "split_seed": args.split_seed,

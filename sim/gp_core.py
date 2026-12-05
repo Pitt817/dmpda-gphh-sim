@@ -121,6 +121,14 @@ def _t_csz(sim, k, j, t):
 # main / run_seed 各设置一次，终端函数读它，避免改动所有 policy 调用点。
 GAP_SYM = 0
 
+# 终端集口径开关（2026-12-05，E5 方案）："base"=历史 18 终端（默认，
+# 逐位可复现）；"sustain"=base + 4 个可持续终端。与 GAP_SYM 同模式，
+# 由 run_seed 每种子设置一次，编译/初种群/变异/求值统一读它。
+TERM_SET = "base"
+# 终端消融用：在 base/sustain 之上追加或删除指定终端（T3~T9）。
+TERM_EXTRA = ()
+TERM_DROP = ()
+
 
 def _t_gap(sim, k, j, t):
     """γ_j − U_j^{proj}(t)，>0 表示按当前预期压不住。
@@ -245,6 +253,56 @@ def _t_zero(sim, k, j, t):
     return 0.0
 
 
+# ---- 可持续终端（E5 方案，2026-12-05）-------------------------------- #
+# 动机：裸 grem=u·b/r 是"剩余压制总量"，和"这次处置还要多久"不是同一
+# 把尺子，GP 因此学不出"余剂能否撑到扑灭"。这四个量把余剂与作业时长
+# 放在同一时间轴上，且全部只用时刻 t 可观测的状态。
+def _t_trem(sim, k, j, t):
+    """不补给时还能连续工作的时长 b_k / r_k。"""
+    r = sim.ins.r[k]
+    if r <= 0:
+        return 1e9
+    return sim.b[k] / r
+
+
+def _t_workdur(sim, k, j, t):
+    """预计作业时长：q_j(t+tt) / (U⁺_j − γ_j)。
+
+    tt=travel_time(k,j) 用当前位置；q_j(t+tt) 用 current_demand 把**已检测
+    火点 j** 的当前火势外推到抵达时刻；U⁺=projected_power(j)+u_k 是当前
+    联盟（含在途）加上被评估智能体。不读未来新火点。
+    """
+    tt = sim.travel_time(k, j)
+    q = sim.current_demand(j, t + tt)
+    U = sim.projected_power(j) + sim.ins.u[k]
+    net = U - sim.ins.gamma[j]
+    if net <= 1e-12:
+        return 1e9
+    return q / net
+
+
+def _t_cover(sim, k, j, t):
+    """余剂覆盖系数 t_rem / work_dur；<1 表示大概率中途耗尽。"""
+    trem = _t_trem(sim, k, j, t)
+    if trem >= 1e9:
+        return 1e9
+    wd = _t_workdur(sim, k, j, t)
+    if wd <= 1e-12 or wd >= 1e9:   # 压不住时不存在"覆盖"概念
+        return 0.0
+    return trem / wd
+
+
+def _t_refillcost(sim, k, j, t):
+    """从当前位置返补、再去目标火点的时间成本。"""
+    px, py = sim.rob_pos[k]
+    dx, dy = sim.ins.depot
+    tx, ty = sim.ins.task_loc[j]
+    s = sim.ins.s[k]
+    back = ((px - dx) ** 2 + (py - dy) ** 2) ** 0.5 / s + sim.ins.tau[k]
+    go = ((dx - tx) ** 2 + (dy - ty) ** 2) ** 0.5 / s
+    return back + go
+
+
 TERMINALS = {
     "q":     (_t_q,     "火点当前火势 q_j(t)"),
     "gamma": (_t_gamma, "火势增长速率 γ_j"),
@@ -267,6 +325,17 @@ TERMINALS = {
     "zero":  (_t_zero,  "常量 0"),
 }
 TERM_NAMES = list(TERMINALS)
+
+# 可持续终端注册在 TERM_NAMES 固化**之后**：base 名单仍是历史 18 个，
+# 逐个终端的随机序列、编译形参顺序、评分取值全部不变，历史结果可逐位复现。
+SUSTAIN_TERMINALS = {
+    "t_rem":       (_t_trem,       "不补给时还能连续工作的时长 b/r"),
+    "work_dur":    (_t_workdur,    "按当前火势外推到抵达时刻的预计作业时长"),
+    "cover":       (_t_cover,      "余剂覆盖系数 t_rem/work_dur，<1 中途耗尽"),
+    "refill_cost": (_t_refillcost, "返补再去目标火点的时间成本"),
+}
+TERMINALS.update(SUSTAIN_TERMINALS)
+SUSTAIN_TERM_NAMES = list(SUSTAIN_TERMINALS)
 
 # 双树架构的终端集划分：
 #   树 P（任务优先级，签名 (j,t)）只用任务级终端，不含任何 k 相关量；
@@ -295,6 +364,20 @@ AGENT_TERM_NAMES = list(AGENT_TERMINALS)
 ARGS = ", ".join(TERM_NAMES)
 
 
+def active_term_names():
+    """当前生效的终端名单；默认档返回原 TERM_NAMES 对象，历史逐位不变。"""
+    if TERM_SET == "base" and not TERM_EXTRA and not TERM_DROP:
+        return TERM_NAMES
+    names = list(TERM_NAMES)
+    if TERM_SET == "sustain":
+        names += [n for n in SUSTAIN_TERM_NAMES if n not in names]
+    if TERM_EXTRA:
+        names += [n for n in TERM_EXTRA if n not in names]
+    if TERM_DROP:
+        names = [n for n in names if n not in TERM_DROP]
+    return names
+
+
 def is_terminal(node: Tree) -> bool:
     return len(node) == 1
 
@@ -305,7 +388,7 @@ def is_terminal(node: Tree) -> bool:
 def rand_tree(rng: random.Random, max_depth: int, full: bool = False,
               term_names: List[str] = None) -> Tree:
     """随机生成一棵树。full=True 时除叶层外全用函数（满树）。"""
-    names = term_names or TERM_NAMES
+    names = term_names or active_term_names()
     if max_depth <= 0:
         return (rng.choice(names),)
     if not full and rng.random() < 0.35:
@@ -407,7 +490,7 @@ def to_infix(node: Tree) -> str:
 
 def compile_tree(node: Tree, term_names: List[str] = None) -> Callable:
     """编译成 lambda(len(term_names) 个终端值) -> 分数。"""
-    names = term_names or TERM_NAMES
+    names = term_names or active_term_names()
     src = f"lambda {', '.join(names)}: {to_source(node)}"
     return eval(src, {"add": add, "sub": sub, "mul": mul, "pdiv": pdiv,
                       "max": max, "min": min})
@@ -421,7 +504,7 @@ def scores_of(compiled: Callable, sim, k: int, j: int, t: float,
     按名字遍历而非硬编码位置，增删终端时不会错位。
     terminals 可覆盖终端表（CoGP 的 ASH 用 AGENT_TERMINALS）。
     """
-    names = term_names or TERM_NAMES
+    names = term_names or active_term_names()
     tbl = terminals or TERMINALS
     v = compiled(*[tbl[name][0](sim, k, j, t) for name in names])
     if v != v:                      # NaN

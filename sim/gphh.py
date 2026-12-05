@@ -479,8 +479,12 @@ class GPHH:
     def run(self, verbose: bool = True) -> GPHHResult:
         cfg = self.cfg
         t_start = time.time()
+        # 单树路径的终端名单随 --term-set 切换；双树/CoGP 各自显式传名单，
+        # 不受影响（见 run_dual / run_cogp）。
+        term_names = gp.active_term_names()
         pop = gp.ramped_population(self.rng, cfg.pop_size,
-                                   cfg.init_min_depth, cfg.init_max_depth)
+                                   cfg.init_min_depth, cfg.init_max_depth,
+                                   term_names)
         fits = [self.evaluate(t) for t in pop]
         sel = self._selection_fit(fits, pop)
 
@@ -505,7 +509,7 @@ class GPHH:
                             new_pop.append(c)
                 elif r < cfg.cx_rate + cfg.mut_rate:
                     p = self._tournament(pop, sel)
-                    m = gp.mutate(self.rng, p)
+                    m = gp.mutate(self.rng, p, term_names=term_names)
                     if self._valid(m):
                         new_pop.append(m)
                 else:
