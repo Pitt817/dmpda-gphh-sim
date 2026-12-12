@@ -356,6 +356,128 @@ SUSTAIN_TERMINALS = {
 TERMINALS.update(SUSTAIN_TERMINALS)
 SUSTAIN_TERM_NAMES = list(SUSTAIN_TERMINALS)
 
+# ---- 原文终端（Gao et al. TCYB 2022 Table II，2026-12-12 方案 v3）-------- #
+# 原文 15 符号中 TC/CD/AB/ICR 与现有 tt/q/u/gamma 等价，直接复用；
+# 以下 11 个为补齐实现。全部只用时刻 t 可观测信息：已检测火点、当前
+# 联盟/在途/余剂状态与当前时刻外推，不读未来检测时刻、位置或事件。
+def _t_dam(sim, k, j, t):
+    """DAM：到达时刻的需求。按当前净速率把已检测火点 j 外推到 t+tt。"""
+    tt = sim.travel_time(k, j)
+    return sim.current_demand(j, t + tt)
+
+
+def _t_cr(sim, k, j, t):
+    """CR：候选任务当前变化率 = γ_j − 已到场压制率（>0 表示正在增长）。"""
+    return sim.suppression_gap(j)
+
+
+def _t_frt(sim, k, j, t):
+    """FRT：剩余任务比例 = 已检测未扑灭数 / 已检测总数。"""
+    n_det = sim._det_ptr
+    if n_det <= 0:
+        return 0.0
+    return sim.n_un() / n_det
+
+
+def _t_fut(sim, k, j, t):
+    """FUT：未分配任务比例 = 已检测未扑灭且无联盟无在途的火点数 / 已检测总数。"""
+    n_det = sim._det_ptr
+    if n_det <= 0:
+        return 0.0
+    n_free = 0
+    for jj in range(sim.N):
+        if (sim.detected[jj] and not sim.completed[jj]
+                and not sim.coalition[jj] and sim.pending_u[jj] <= 1e-12):
+            n_free += 1
+    return n_free / n_det
+
+
+def _t_nrt(sim, k, j, t):
+    """NRT：已分配给候选任务的机器人数，含在途（csz 只数已到场）。"""
+    n = len(sim.coalition[j])
+    for kk in range(sim.M):
+        if sim.rob_state[kk] == 1 and sim.rob_target[kk] == j:  # TRAVEL
+            n += 1
+    return float(n)
+
+
+def _t_tab(sim, k, j, t):
+    """TAB：已分配总能力 = 已到场 + 在途。"""
+    return sim.projected_power(j)
+
+
+def _t_itab(sim, k, j, t):
+    """ITAB：预测变化率 = γ_j − U_proj(j)（>0 表示按当前预期压不住）。"""
+    return sim.ins.gamma[j] - sim.projected_power(j)
+
+
+def _t_tdt(sim, k, j, t):
+    """TDT：候选任务的（绝对）检测时刻 t0_j。已检测即已知，不涉未来。"""
+    return sim.ins.t0[j]
+
+
+def _t_lct(sim, k, j, t):
+    """LCT：执行该任务的机器人最晚开始时刻 = max(已到场成员的加入时刻,
+    在途成员的预计到达时刻)；尚无已分配成员时返回当前时刻 t。"""
+    latest = -INF_F
+    for kk in sim.coalition[j]:
+        if sim.rob_joined_t[kk] > latest:
+            latest = sim.rob_joined_t[kk]
+    for kk in range(sim.M):
+        if sim.rob_state[kk] == 1 and sim.rob_target[kk] == j:  # TRAVEL
+            if sim.rob_arrive_t[kk] > latest:
+                latest = sim.rob_arrive_t[kk]
+    return t if latest == -INF_F else latest
+
+
+def _t_fep(sim, k, j, t):
+    """FEP：执行该任务的最早开始时刻 = 首个到场者的加入时刻；
+    尚无到场者时返回 1e9 哨兵（与 rel/work_dur 的哨兵风格一致）。"""
+    fs = sim.first_start[j]
+    return fs if fs < INF_F else 1e9
+
+
+def _t_rcmp(sim, k, j, t):
+    """RCMP：有无该机器人时的完工时间收益 = ct_without − ct_with。
+
+    ct 按含在途的 projected_power 口径：ct = q(t)/(U−γ)，压不住时取 1e9
+    哨兵。U_with = U_proj + u_k，故收益恒 >= 0；without 压不住而 with
+    压得住时给出大正值（"救命"信号）；都压不住时为 0。
+    """
+    q = sim.current_demand(j, t)
+    g = sim.ins.gamma[j]
+    U_wo = sim.projected_power(j)
+    U_wi = U_wo + sim.ins.u[k]
+    ct_wo = q / (U_wo - g) if U_wo > g + 1e-12 else 1e9
+    ct_wi = q / (U_wi - g) if U_wi > g + 1e-12 else 1e9
+    return ct_wo - ct_wi
+
+
+INF_F = float("inf")
+
+PAPER_NEW_TERMINALS = {
+    "dam":  (_t_dam,  "DAM 到达时刻的需求 q_j(t+tt)"),
+    "cr":   (_t_cr,   "CR 当前变化率 γ_j−U_coalition"),
+    "frt":  (_t_frt,  "FRT 剩余任务比例"),
+    "fut":  (_t_fut,  "FUT 未分配任务比例"),
+    "nrt":  (_t_nrt,  "NRT 已分配机器人数（含在途）"),
+    "tab":  (_t_tab,  "TAB 已分配总能力（含在途）"),
+    "itab": (_t_itab, "ITAB 预测变化率 γ_j−U_proj"),
+    "tdt":  (_t_tdt,  "TDT 检测时刻 t0_j"),
+    "lct":  (_t_lct,  "LCT 最晚开始时刻"),
+    "fep":  (_t_fep,  "FEP 最早开始时刻"),
+    "rcmp": (_t_rcmp, "RCMP 有无该机器人的完工时间收益"),
+}
+TERMINALS.update(PAPER_NEW_TERMINALS)
+
+# 原文 15 符号名单（TC/CD/AB/ICR 复用 tt/q/u/gamma），顺序固定。
+PAPER_TERM_NAMES = ["tt", "q", "u", "gamma",
+                    "dam", "cr", "frt", "fut", "nrt", "tab", "itab",
+                    "tdt", "lct", "fep", "rcmp"]
+# paper_ext = 原文 15 + 灭火剂 4 终端（方案 v3 §2.2b；work_dur 已证冗余不列）。
+PAPER_EXT_TERM_NAMES = PAPER_TERM_NAMES + ["grem", "t_rem", "cover",
+                                           "refill_cost"]
+
 # 双树架构的终端集划分：
 #   树 P（任务优先级，签名 (j,t)）只用任务级终端，不含任何 k 相关量；
 #   树 A（联盟分配，签名 (k,j,t)）用全部终端。
@@ -387,13 +509,18 @@ def active_term_names():
     """当前生效的终端名单；默认档返回原 TERM_NAMES 对象，历史逐位不变。"""
     if TERM_SET == "base" and not TERM_EXTRA and not TERM_DROP:
         return TERM_NAMES
-    names = list(TERM_NAMES)
-    if TERM_SET == "sustain":
-        names += [n for n in SUSTAIN_TERM_NAMES if n not in names]
-    if TERM_SET == "sustain3":
-        # 语义验证发现 work_dur == rel − tt（冗余），去掉它，只留 3 个
-        names += [n for n in SUSTAIN_TERM_NAMES
-                  if n != "work_dur" and n not in names]
+    if TERM_SET == "paper":
+        names = list(PAPER_TERM_NAMES)
+    elif TERM_SET == "paper_ext":
+        names = list(PAPER_EXT_TERM_NAMES)
+    else:
+        names = list(TERM_NAMES)
+        if TERM_SET == "sustain":
+            names += [n for n in SUSTAIN_TERM_NAMES if n not in names]
+        if TERM_SET == "sustain3":
+            # 语义验证发现 work_dur == rel − tt（冗余），去掉它，只留 3 个
+            names += [n for n in SUSTAIN_TERM_NAMES
+                      if n != "work_dur" and n not in names]
     if TERM_EXTRA:
         names += [n for n in TERM_EXTRA if n not in names]
     if TERM_DROP:

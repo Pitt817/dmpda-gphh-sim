@@ -196,6 +196,8 @@ def run_seed(job):
         "train_best_src": gp.to_source(res.train_best_tree),
         "val_fit": res.val_fitness,
         "test_fit": res.test_fitness,
+        "ok_tr": ok_tr,
+        "ok_te": ok_te,
         "n_champ_cand": res.n_champ_cand,
         "n_cand_all": res.n_cand_all,
         "fte_tb": fte_tb,
@@ -383,10 +385,13 @@ def main():
                     choices=[0, 1],
                     help="Q4 消融：DEPLETE 撤离是否触发全量重分配（仅 A/B 生效）")
     ap.add_argument("--term-set", default="base",
-                    choices=["base", "sustain", "sustain3"],
+                    choices=["base", "sustain", "sustain3",
+                             "paper", "paper_ext"],
                     help="终端集：base=历史 18 个（默认）；"
                          "sustain=加 4 个（历史兼容）；"
-                         "sustain3=加 t_rem/cover/refill_cost 三个（去掉冗余 work_dur）")
+                         "sustain3=加 t_rem/cover/refill_cost 三个（去掉冗余 work_dur）；"
+                         "paper=原文 15 符号（R0）；"
+                         "paper_ext=原文 15 + 灭火剂 4 终端（R1）")
     ap.add_argument("--term-extra", default="",
                     help="逗号分隔的追加终端（如 t_rem,cover），叠加在 --term-set 之上")
     ap.add_argument("--term-drop", default="",
