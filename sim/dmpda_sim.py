@@ -153,7 +153,7 @@ class Simulator:
                  mode: str = "agent", verbose: bool = False,
                  wait_strategy: str = "stay", phi: int = 10,
                  realloc_on_deplete: bool = True, arch: str = "single",
-                 lose_filter: bool = True):
+                 lose_filter: bool = True, paper_fail: bool = True):
         self.ins = ins
         # 三种架构，单树/旧双树路径一行不动：
         #   single: policy = (sim,k,j,t)->float
@@ -183,6 +183,11 @@ class Simulator:
         # agent_r：lose 硬过滤开关。True 保持历史语义（模板禁令），
         # False 把"抽走是否失守"降为 GP 输入特征，让 GP 自己学何时改派。
         self.lose_filter = lose_filter
+        # P0（2026-12-12，对齐原文 Algorithm 2）：无增援可能时 U<=γ 即判失败，
+        # 见 _hopeless。原行为是纯时钟熔断（tl=3*max(t0)+5000），坏规则会在
+        # DEPLETE/REFILL 有限事件间长期空转到时钟到限。诊断脚本显式传
+        # paper_fail=False 复现旧行为做改前/改后对照。
+        self.paper_fail = paper_fail
 
         N, M = ins.N, ins.M
         self.N, self.M = N, M
@@ -212,6 +217,8 @@ class Simulator:
         self.rob_epoch = [0] * M
         self.rob_target = [-1] * M           # 在途目标（供 cluster filter 参考）
         self.rob_arrive_t = [INF] * M        # 预计到达时刻
+        self.rob_joined_t = [INF] * M        # 加入当前联盟的时刻（WORK 时有效，
+                                             # 供原文 LCT 终端取最晚开始时刻）
         self.b = list(ins.B)                 # 剩余灭火剂
         self.b_t = [0.0] * M                 # 灭火剂上次结算时刻
         self.rob_busy = [0.0] * M            # 累计作业+行驶+返程时间
@@ -326,6 +333,48 @@ class Simulator:
     def remaining_budget(self, k: int) -> float:
         """G_k^rem(t) = u_k * b_k(t) / r_k：剩余可压制总量。"""
         return self.ins.u[k] * self.b[k] / self.ins.r[k]
+
+    # ===================================================================== #
+    # P0：原文失败语义（2026-12-12）
+    # ===================================================================== #
+    def _hopeless(self) -> bool:
+        """全局可用能力耗尽判定：满足时立即判实例失败（原文 Alg.2 的
+        "事件推进到 t=∞ 即 return Error"在含灭火剂模型下的等价物）。
+
+        四条同时满足才宣判（保守，宁缺勿滥）：
+          1. 存在已检测未扑灭任务；
+          2. 每个这样的任务把在途能力全算上仍 projected_power(j) <= γ_j
+             —— 当前联盟与全部可用在途能力都压不住；
+          3. 无 IDLE 智能体 —— 无立即可派之力；
+          4. 无 BACK/FILLING 智能体 —— 无补给归来之力。
+
+        满足时事件堆里不可能再有有效 COMPLETE（条件 2 排除 U>γ 的任务，
+        联盟变动产生的事件由 epoch 作废），只剩已计入 pending 的 ARRIVE
+        与只会减小联盟的 DEPLETE：没有任何事件能提升任一任务的压制能力，
+        而火势持续增长。含灭火剂后 DEPLETE/REFILL 循环使"堆顶事件为 ∞"
+        永不出现，故原 DeadlockError 触发不了，真实熔断只剩时钟 ——
+        本判定把失败时刻从时钟上限提前到能力耗尽的实际时刻。
+        惩罚适应度与时钟熔断同为 tl*3，对训练信号数值无影响。
+        """
+        tun = None
+        for j in range(self.N):
+            if self.detected[j] and not self.completed[j]:
+                if self.projected_power(j) > self.ins.gamma[j] + EPS:
+                    return False                # 条件 2：仍有压得住的任务
+                tun = j
+        if tun is None:
+            return False                        # 条件 1：无已检测未扑灭任务
+        for k in range(self.M):
+            s = self.rob_state[k]
+            if s == IDLE or s == BACK or s == FILLING:
+                return False                # 条件 3/4：仍有增援可来
+        return True
+
+    def _fail_if_hopeless(self) -> None:
+        if self.paper_fail and self._hopeless():
+            raise DeadlockError(
+                f"全局可用能力耗尽：仍剩 {self.n_un()} 个已检测火点未扑灭，"
+                f"含在途均 U<=γ，且无待命/返补智能体（t={self.t:.2f}）")
 
     # ===================================================================== #
     # 检测
@@ -697,6 +746,7 @@ class Simulator:
         self.rob_task[k] = j
         self.rob_target[k] = j
         self.rob_arrive_t[k] = arrive_t
+        self.rob_joined_t[k] = INF
         self.pending_u[j] += self.ins.u[k]
         heapq.heappush(heap, Event(arrive_t, k, j, ARRIVE, e))
         if self.verbose:
@@ -711,6 +761,7 @@ class Simulator:
         self.rob_epoch[k] += 1
         self.rob_state[k] = IDLE
         self.rob_task[k] = -1
+        self.rob_joined_t[k] = INF
 
     def _reallocate(self, t: float, heap: list) -> None:
         """全量重分配：对 T_un 全集重新求解所有联盟（逻辑清空→重建）。"""
@@ -837,6 +888,7 @@ class Simulator:
             if trig is None:
                 break
             self._reallocate(self.t, heap)
+            self._fail_if_hopeless()
 
         # 时限只在循环顶部检查：若最后一个 COMPLETE 发生在 tl 之后，
         # all(completed) 会让循环直接退出而绕过检查。收尾统一按时钟复核。
@@ -932,6 +984,7 @@ class Simulator:
         self.rob_state[k] = WORK
         self.rob_task[k] = j
         self.rob_pos[k] = self.ins.task_loc[j]
+        self.rob_joined_t[k] = t
 
         U = self._coalition_power(j)
         g = self.ins.gamma[j]
@@ -939,6 +992,7 @@ class Simulator:
             self.coalition[j].discard(k)
             self.rob_state[k] = IDLE
             self.rob_task[k] = -1
+            self.rob_joined_t[k] = INF
             if self.verbose:
                 self.log.append(f"  t={t:8.2f} 抵达 r{k} -> T{j} 能力不足，放弃")
             return [k]
@@ -971,6 +1025,7 @@ class Simulator:
             self.coalition[j].discard(k)
         self.rob_state[k] = BACK
         self.rob_task[k] = -1
+        self.rob_joined_t[k] = INF
         self._clear_target(k)
 
         px, py = self.rob_pos[k]
@@ -1010,6 +1065,7 @@ class Simulator:
             self.rob_last_t[k] = t
             self.rob_state[k] = IDLE
             self.rob_task[k] = -1
+            self.rob_joined_t[k] = INF
             self._clear_target(k)
         if self.verbose:
             self.log.append(f"  t={t:8.2f} 扑灭 T{j} (联盟规模 {len(released)}, ct={t:.2f})")
@@ -1121,6 +1177,8 @@ class Simulator:
             # agent_r：空闲者照常接单后，评估新火点是否要抽调在役者
             if self.mode == "agent_r" and self.new_tasks_since_decision:
                 self._try_redirect(self.t, heap)
+
+            self._fail_if_hopeless()
 
             if not heap:
                 nxt = self._undetected_next_time()
