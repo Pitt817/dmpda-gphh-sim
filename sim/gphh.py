@@ -53,6 +53,9 @@ class GPHHConfig:
     # agent_r 的 lose 硬过滤开关：True=模板禁令（历史语义），
     # False=交给 GP 的 lose 终端 + gain>0。由 CLI --lose-filter 控制。
     lose_filter: bool = True
+    # 论文 Algorithm 3 紧急任务过滤器的 archive 上限 φ。默认 10 = 历史行为；
+    # 对齐论文时设 20。判断阈值读 Simulator.phi，与 archive 上限同源。
+    filter_phi: int = 10
 
 
 @dataclass
@@ -106,6 +109,7 @@ class GPHH:
                 sim = Simulator(ins, policy, filter_=self.filter_,
                                 mode=self.cfg.mode,
                                 wait_strategy=self.cfg.wait_strategy,
+                                phi=self.cfg.filter_phi,
                                 realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
                                 lose_filter=bool(self.cfg.lose_filter))
                 res = sim.run(time_limit=tl)
@@ -143,6 +147,7 @@ class GPHH:
                 # 用户决定先不动 dual/cogp，只影响这两条架构。
                 sim = Simulator(ins, (polP, polA), filter_=self.filter_,
                                 mode="A", wait_strategy=self.cfg.wait_strategy,
+                                phi=self.cfg.filter_phi,
                                 realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
                                 lose_filter=bool(self.cfg.lose_filter))
                 res = sim.run(time_limit=tl)
@@ -183,6 +188,7 @@ class GPHH:
             try:
                 sim = Simulator(ins, policy, filter_=self.filter_,
                                 mode="A", wait_strategy=self.cfg.wait_strategy,
+                                phi=self.cfg.filter_phi,
                                 realloc_on_deplete=bool(self.cfg.realloc_on_deplete),
                                 arch=arch,
                                 lose_filter=bool(self.cfg.lose_filter))

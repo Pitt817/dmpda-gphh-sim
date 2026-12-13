@@ -203,6 +203,10 @@ class Simulator:
         self.final_coalition = [0] * N
         self.final_q = [0.0] * N
         self.archive: List[float] = []
+        # 只读计数探针（2026-12-13）：不改仿真语义，仅记录紧急任务分支是否被
+        # 真正激活、archive 达到过的峰值长度。用于验证论文机制是否通电。
+        self.n_urgent_hits = 0
+        self.archive_peak = 0
         self._cand_cache: Optional[List[int]] = None
         self._n_un_cache = 0          # 决策阶段内缓存的 |T^un(t)|
         self._n_idle_cache = 0        # 决策阶段内缓存的待命智能体数
@@ -1056,6 +1060,8 @@ class Simulator:
         if len(self.archive) >= self.phi:
             self.archive.pop(0)
         self.archive.append(ep)
+        if len(self.archive) > self.archive_peak:
+            self.archive_peak = len(self.archive)
         self.coalition[j].clear()
         for k in released:
             self._consume(k, t)

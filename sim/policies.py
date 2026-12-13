@@ -188,15 +188,25 @@ def make_cluster_filter(omega=10.0, phi=10):
            执行时长 ep 超过 ω × archive 中的最大 ep，判为 urgent，
            强制所有智能体去做它。
     规则 2 避免白跑：若某火点在"我抵达之前"就会被现有联盟扑灭，剔除。
+
+    phi 接线（2026-12-13）：判断阈值改为读 sim.phi，与 archive 上限
+    （Simulator 里 len(archive) >= self.phi 时 pop(0)）同源。入参 phi 仅作
+    没有 sim.phi 属性时的兜底，避免两处各自默认 10 导致设 φ=20 永不触发。
+    omega 仍由此闭包持有（判断逻辑用），经 CLI --filter-omega 传入。
     """
 
     def cluster_filter(sim, rob, t, cands):
-        if len(sim.archive) >= phi:
+        # 单一真相源：archive 上限与判定阈值都取 sim.phi
+        phi_eff = getattr(sim, "phi", phi)
+        if len(sim.archive) >= phi_eff:
             ep_max = max(sim.archive)
             urgent = [j for j in cands
                       if est_exec_period(sim, rob, j, t) not in (INF,)
                       and est_exec_period(sim, rob, j, t) > omega * ep_max]
             if urgent:
+                # 只读计数探针：不改决策，仅记录紧急分支是否被激活
+                if hasattr(sim, "n_urgent_hits"):
+                    sim.n_urgent_hits += 1
                 return [max(urgent, key=lambda j: est_exec_period(sim, rob, j, t))]
 
         kept = []
@@ -220,6 +230,27 @@ def make_combined_filter(omega=10.0, phi=10, use_budget=False):
     def combined(sim, rob, t, cands):
         return tail(sim, rob, t, cf(sim, rob, t, cands))
     return combined
+
+
+def build_filter(name: str, omega: float = 10.0, phi: int = 10):
+    """按名字构造 filter，可覆盖 cluster 的 omega/phi。
+
+    FILTERS 里的预置实例用默认 10/10，保证历史行为不变；CLI 需要自定义
+    φ/ω（对齐论文 20/20）时走这里动态构造，不影响预置实例。
+    """
+    if name == "none":
+        return identity_filter
+    if name == "feasible":
+        return feasible_filter
+    if name == "affordable":
+        return affordable_filter
+    if name == "cluster":
+        return make_cluster_filter(omega=omega, phi=phi)
+    if name == "cluster+feasible":
+        return make_combined_filter(omega=omega, phi=phi)
+    if name == "cluster+affordable":
+        return make_combined_filter(omega=omega, phi=phi, use_budget=True)
+    raise ValueError(f"未知 filter 名 {name!r}")
 
 
 FILTERS = {

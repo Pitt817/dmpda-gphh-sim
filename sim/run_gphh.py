@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from dmpda_instance import gen_instance
 from dmpda_sim import Simulator, DeadlockError
-from policies import POLICIES, FILTERS, feasible_filter
+from policies import POLICIES, FILTERS, feasible_filter, build_filter
 import gp_core as gp
 from gphh import GPHH, GPHHConfig
 
@@ -44,6 +44,11 @@ GAP_SYM = 0
 # 终端集口径："base"=历史 18 终端 / "sustain"=加 4 个可持续终端。
 # main 与 run_seed 各设置一次，gp_core.active_term_names 读它；base 为默认。
 TERM_SET = "base"
+# 论文 Algorithm 3 紧急任务过滤器参数：archive 上限 φ 与倍数 ω。
+# main / run_seed 各设置一次；eval_rule / mspan_vector 向 Simulator 传 phi，
+# cluster filter 的 omega 由 build_filter 构造时注入。默认 10/10 = 历史行为。
+FILTER_PHI = 10
+FILTER_OMEGA = 10.0
 
 
 def tl_of(ins):
@@ -66,6 +71,7 @@ def eval_rule(policy, instances, filter_, mode, wait_strategy="stay"):
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
                             wait_strategy=wait_strategy, arch=ARCH,
+                            phi=FILTER_PHI,
                             realloc_on_deplete=bool(REALLOC_ON_DEPLETE),
                             lose_filter=bool(LOSE_FILTER))
             r = sim.run(time_limit=tl)
@@ -88,6 +94,7 @@ def mspan_vector(policy, instances, filter_, mode):
         try:
             sim = Simulator(ins, policy, filter_=filter_, mode=mode,
                             wait_strategy="stay", arch=ARCH,
+                            phi=FILTER_PHI,
                             realloc_on_deplete=bool(REALLOC_ON_DEPLETE),
                             lose_filter=bool(LOSE_FILTER))
             r = sim.run(time_limit=tl)
@@ -142,24 +149,28 @@ def paired_t(a, b):
 def run_seed(job):
     """跑一个种子。定义在模块顶层，供 multiprocessing 池调用。"""
     global REALLOC_ON_DEPLETE, ARCH, LOSE_FILTER, GAP_SYM, TERM_SET
+    global FILTER_PHI, FILTER_OMEGA
     (sd, train, test, val, allins, mode, filt_name, pop, gen,
      parsimony, champ_top, dump_top, want_dump, rod,
      arch, pop_task, pop_assign, selection, lf, gap_sym, term_set,
-     term_extra, term_drop, rel_sym) = job
+     term_extra, term_drop, rel_sym, filter_phi, filter_omega) = job
     REALLOC_ON_DEPLETE = rod
     ARCH = arch
     LOSE_FILTER = lf
+    FILTER_PHI = filter_phi
+    FILTER_OMEGA = filter_omega
     gp.GAP_SYM = gap_sym
     gp.REL_SYM = rel_sym
     TERM_SET = gp.TERM_SET = term_set
     gp.TERM_EXTRA = term_extra
     gp.TERM_DROP = term_drop
-    filter_ = FILTERS[filt_name]
+    filter_ = build_filter(filt_name, omega=filter_omega, phi=filter_phi)
     cfg = GPHHConfig(pop_size=pop, generations=gen, mode=mode, seed=sd,
                      parsimony=parsimony, champ_top=champ_top,
                      realloc_on_deplete=rod, arch=arch,
                      pop_task=pop_task, pop_assign=pop_assign,
-                     selection=selection, lose_filter=bool(lf))
+                     selection=selection, lose_filter=bool(lf),
+                     filter_phi=filter_phi)
     g = GPHH(train, test=test, val=val, filter_=filter_, cfg=cfg)
     if arch == "dual":
         res = g.run_dual(verbose=False)
@@ -333,6 +344,7 @@ def parse_src(src: str):
 
 def main():
     global REALLOC_ON_DEPLETE, LOSE_FILTER, GAP_SYM, TERM_SET
+    global FILTER_PHI, FILTER_OMEGA
     # TODO(P0, 2026-12-01 暂缓)：这里漏了 global ARCH 与 ARCH = args.arch。
     # 多进程时父进程 ARCH 仍是 "single"，dual/cogp 收尾 eval_rule 把 tuple
     # policy 交给 Simulator 会抛 TypeError。只影响 dual/cogp，用户决定暂缓。
@@ -409,6 +421,11 @@ def main():
                          "GP 的 _t_lose 终端 + gain>0 自行学习（默认）")
     ap.add_argument("--filter", default="feasible",
                     choices=["none", "feasible", "cluster+feasible"])
+    ap.add_argument("--filter-phi", type=int, default=10,
+                    help="紧急任务过滤器 archive 上限 φ（默认 10=历史行为；"
+                         "对齐论文设 20）。判断阈值与 archive 上限同源。")
+    ap.add_argument("--filter-omega", type=float, default=10.0,
+                    help="紧急任务判定倍数 ω（默认 10=历史行为；对齐论文设 20）。")
     ap.add_argument("--gamma-level", default="S",
                     choices=["S", "M", "L"],
                     help="火势增长率档位，直接选用 dmpda_instance.GAMMA_RANGES "
@@ -430,6 +447,8 @@ def main():
     REALLOC_ON_DEPLETE = args.realloc_on_deplete
     LOSE_FILTER = args.lose_filter
     GAP_SYM = args.gap_sym
+    FILTER_PHI = args.filter_phi
+    FILTER_OMEGA = args.filter_omega
     gp.GAP_SYM = args.gap_sym
     gp.REL_SYM = args.rel_sym
     TERM_SET = gp.TERM_SET = args.term_set
@@ -476,7 +495,7 @@ def main():
                 for s in range(101, 101 + args.n_test)]
     else:
         test = pool[args.n_train + n_val:args.n_train + n_val + args.n_test]
-    filter_ = FILTERS[args.filter]
+    filter_ = build_filter(args.filter, omega=args.filter_omega, phi=args.filter_phi)
 
     print("=" * 78)
     print("GPHH：进化反应式协同策略（RCS）")
@@ -495,7 +514,7 @@ def main():
                  "cogp": f"CoGP TPH{pop_task}+ASH{pop_assign}"
                          f"（父本 {args.selection}）"}[args.arch]
     print(f"  种群 {pop}，代数 {gen}，决策方式 {mode_name}，架构 {arch_name}，"
-          f"过滤器 {args.filter}，"
+          f"过滤器 {args.filter}（φ={args.filter_phi}, ω={args.filter_omega}），"
           f"DEPLETE 重排 {'开' if args.realloc_on_deplete else '关'}")
     if args.mode == "agent_r":
         print(f"  agent_r lose 硬过滤："
@@ -539,7 +558,8 @@ def main():
              args.realloc_on_deplete,
              args.arch, pop_task, pop_assign, args.selection,
              args.lose_filter, args.gap_sym, args.term_set,
-             term_extra, term_drop, args.rel_sym)
+             term_extra, term_drop, args.rel_sym,
+             args.filter_phi, args.filter_omega)
             for i in range(args.seeds)]
     t0 = time.time()
     runs = [None] * args.seeds
@@ -582,6 +602,8 @@ def main():
                      "pop_task": pop_task if args.arch in ("dual", "cogp") else None,
                      "pop_assign": pop_assign if args.arch in ("dual", "cogp") else None,
                      "filter": args.filter, "parsimony": args.parsimony,
+                     "filter_phi": args.filter_phi,
+                     "filter_omega": args.filter_omega,
                      "gamma_level": args.gamma_level,
                      "abi_var": args.abi_var,
                      "m_agents": tr_m, "n_tasks": tr_n,
