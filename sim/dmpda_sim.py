@@ -195,6 +195,10 @@ class Simulator:
         # --- 火点状态 ---
         self.detected = [False] * N
         self.completed = [False] * N
+        # 性能优化(逐位等价)：_is_live[j] == detected[j] and not completed[j]，
+        # 供 _sync_all 只推进活跃火点，跳过必然立即 return 的已完成/未检测火点。
+        # 与 detected/completed 在同处 O(1) 维护，恒等式由验证脚本断言强制。
+        self._is_live = [False] * N
         self.q = [0.0] * N
         self.t_last = [0.0] * N
         self.coalition = [set() for _ in range(N)]
@@ -255,8 +259,13 @@ class Simulator:
         self.t_last[j] = t
 
     def _sync_all(self, t: float) -> None:
+        # 逐位等价优化：迭代顺序仍按 range(N) 升序（与改前完全一致），
+        # 只跳过 detected/completed 均为假的死火点——这些火点改前调用
+        # _advance 也是在入口立即 return，无任何状态副作用。
+        live = self._is_live
         for j in range(self.N):
-            self._advance(j, t)
+            if live[j]:
+                self._advance(j, t)
 
     def _coalition_power(self, j: int) -> float:
         """U(C_j) = Σ_{k∈C_j} u_k（式 \ref{eq:joint}），只含已抵达的智能体。"""
@@ -390,6 +399,7 @@ class Simulator:
         while self._det_ptr < self.N and t0[self._det_ptr] <= t:
             j = self._det_ptr
             self.detected[j] = True
+            self._is_live[j] = True
             self.q[j] = q0[j]
             self.t_last[j] = t0[j]
             self._advance(j, t)
@@ -1053,6 +1063,7 @@ class Simulator:
         released = sorted(self.coalition[j])
         self.final_q[j] = self.q[j]
         self.completed[j] = True
+        self._is_live[j] = False
         self.ct[j] = t
         self.q[j] = 0.0
         self.final_coalition[j] = len(released)
