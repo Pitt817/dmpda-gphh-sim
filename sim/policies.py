@@ -196,11 +196,18 @@ def make_cluster_filter(omega=10.0, phi=10):
     """
 
     def cluster_filter(sim, rob, t, cands):
-        # 单一真相源：archive 上限与判定阈值都取 sim.phi
+        # 严格按论文 Algorithm 3 的行序：规则1（第2–11行）先判，命中即 return；
+        # 未命中才走规则2（第12–16行）剔除白跑。两条规则的判据互不混用。
+
+        # 规则1：archive 满 φ 条后启动识别。单一真相源：上限与阈值都取 sim.phi。
         phi_eff = getattr(sim, "phi", phi)
         if len(sim.archive) >= phi_eff:
             ep_max = max(sim.archive)
-            urgent = [j for j in cands
+            # 论文口径 T_e：已被执行过的未完成任务 = cands 中 first_start<INF
+            # 的那批（first_start 在首个机器人 ARRIVE 时置位）。旧实现对全部
+            # cands 判定，把从未有人去过的火点也当紧急任务，已收窄。
+            te = [j for j in cands if sim.first_start[j] < INF]
+            urgent = [j for j in te
                       if est_exec_period(sim, rob, j, t) not in (INF,)
                       and est_exec_period(sim, rob, j, t) > omega * ep_max]
             if urgent:
@@ -209,6 +216,8 @@ def make_cluster_filter(omega=10.0, phi=10):
                     sim.n_urgent_hits += 1
                 return [max(urgent, key=lambda j: est_exec_period(sim, rob, j, t))]
 
+        # 规则2：剔除“我抵达前就会被当前联盟扑灭”的火点。判据是预计完成
+        # 时刻 ct 与抵达时刻 arrive_t 的比较，不涉及 net_rate。
         kept = []
         for j in cands:
             arrive_t = t + sim.travel_time(rob, j)

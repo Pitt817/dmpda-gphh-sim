@@ -419,8 +419,11 @@ def main():
                     help="agent_r 的 lose 硬过滤：1=模板禁止『抽走会失守』的改派"
                          "（历史语义，用于复现旧结果）；0=去掉禁令，把 lose 交给 "
                          "GP 的 _t_lose 终端 + gain>0 自行学习（默认）")
-    ap.add_argument("--filter", default="feasible",
-                    choices=["none", "feasible", "cluster+feasible"])
+    ap.add_argument("--filter", default="none",
+                    choices=["none", "feasible", "cluster", "cluster+feasible",
+                             "cluster+affordable"],
+                    help="决策前候选过滤器。默认 none=论文口径（GP 仅靠终端自行判断"
+                         "可行性）；feasible/cluster 系列降级为诊断开关，不进主实验。")
     ap.add_argument("--filter-phi", type=int, default=10,
                     help="紧急任务过滤器 archive 上限 φ（默认 10=历史行为；"
                          "对齐论文设 20）。判断阈值与 archive 上限同源。")
