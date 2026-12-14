@@ -10,6 +10,10 @@
 判据（老师批语 v3 口径）：收敛后再看冠军树的多样性与迁移完成率。
 必须做证伪：手工规则若与冠军树同结果，则不是 GP 学到的。
 每个种子跑完立即增量写盘，避免长跑中断丢失全部结果。
+
+终端消融（2026-12-15 新增 --term-set）：paper(15) vs paper_ext(19) 在同样
+带灭火剂配置下各跑 5 种子，检验 4 个余剂终端是否真有用。两组唯一变量是终端集，
+其余（灭火剂/filter/规模/实例/种子）全同，可配对比较。
 """
 import sys, os, time, json, argparse, statistics
 sys.path.insert(0, '.')
@@ -93,9 +97,12 @@ def main():
     ap.add_argument('--test-ns', type=int, nargs='+', default=[30, 100, 300, 500])
     ap.add_argument('--out', default='../.workbuddy/artifacts/gp_coalition_res_200x50.json')
     ap.add_argument('--seed-start', type=int, default=1)
+    ap.add_argument('--term-set', choices=['paper', 'paper_ext'], default='paper_ext',
+                    help='paper=原文15终端(无余剂), paper_ext=原文15+4个余剂终端。'
+                         '终端消融实验唯一变量，其余配置必须相同。')
     args = ap.parse_args()
 
-    gp.TERM_SET = 'paper_ext'
+    gp.TERM_SET = args.term_set
     gp.GAP_SYM = 1
     gp.REL_SYM = 1
     filter_ = build_filter('none')   # 关键：去掉 feasible 抹平
@@ -104,7 +111,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
 
     def flush(results):
-        json.dump({'config': vars(args), 'term_set': 'paper_ext', 'nores': False,
+        json.dump({'config': vars(args), 'term_set': args.term_set, 'nores': False,
                    'filter': 'none', 'results': results},
                   open(out, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
 
