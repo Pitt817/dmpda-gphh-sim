@@ -14,6 +14,11 @@
 终端消融（2026-12-15 新增 --term-set）：paper(15) vs paper_ext(19) 在同样
 带灭火剂配置下各跑 5 种子，检验 4 个余剂终端是否真有用。两组唯一变量是终端集，
 其余（灭火剂/filter/规模/实例/种子）全同，可配对比较。
+
+策略对照（2026-12-15 新增 --mode）：paper(15)+带灭火剂下 agent_r（受控局部改派）
+vs agent（论文基线），唯一变量是策略模式，其余全同，可与 B 组(paper+agent)配对。
+agent_r 是单树模式；paper 集无 lose 终端，故 lose_filter 固定 True（模板硬过滤），
+保持历史语义，不把失守判断交给 GP。
 """
 import sys, os, time, json, argparse, statistics
 sys.path.insert(0, '.')
@@ -35,13 +40,13 @@ def make_instances(n_train, n_test):
             for s in range(1, n_train + n_test + 1)]
 
 
-def eval_policy(pol, instances, filter_, phi=10):
+def eval_policy(pol, instances, filter_, phi=10, mode='agent'):
     """返回 (完成数, 平均makespan[未完成按tl*3], 平均联盟规模, 逐实例makespan)。"""
     ok = 0
     spans, coal, detail = [], [], []
     for ins in instances:
         tl = tl_of(ins)
-        sim = Simulator(ins, pol, filter_=filter_, mode='agent',
+        sim = Simulator(ins, pol, filter_=filter_, mode=mode,
                         wait_strategy='stay', phi=phi, paper_fail=True)
         try:
             r = sim.run(time_limit=tl)
@@ -58,8 +63,8 @@ def eval_policy(pol, instances, filter_, phi=10):
     return ok, statistics.mean(spans), (statistics.mean(coal) if coal else 0), detail
 
 
-def eval_tree(tree, instances, filter_, phi=10):
-    return eval_policy(gp.make_policy(tree), instances, filter_, phi)
+def eval_tree(tree, instances, filter_, phi=10, mode='agent'):
+    return eval_policy(gp.make_policy(tree), instances, filter_, phi, mode)
 
 
 def convergence(history, tail=10):
@@ -100,6 +105,9 @@ def main():
     ap.add_argument('--term-set', choices=['paper', 'paper_ext'], default='paper_ext',
                     help='paper=原文15终端(无余剂), paper_ext=原文15+4个余剂终端。'
                          '终端消融实验唯一变量，其余配置必须相同。')
+    ap.add_argument('--mode', default='agent', choices=['agent', 'agent_r'],
+                    help='策略模式：agent=论文基线, agent_r=agent+受控局部改派。'
+                         '策略对照唯一变量，其余配置必须相同。')
     args = ap.parse_args()
 
     gp.TERM_SET = args.term_set
@@ -112,7 +120,7 @@ def main():
 
     def flush(results):
         json.dump({'config': vars(args), 'term_set': args.term_set, 'nores': False,
-                   'filter': 'none', 'results': results},
+                   'filter': 'none', 'mode': args.mode, 'results': results},
                   open(out, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
 
     results = []
@@ -122,14 +130,14 @@ def main():
 
     for sd in range(args.seed_start, args.seed_start + args.seeds):
         t0 = time.time()
-        cfg = GPHHConfig(pop_size=args.pop, generations=args.gen, mode='agent',
-                         seed=sd, filter_phi=10, champ_top=3)
+        cfg = GPHHConfig(pop_size=args.pop, generations=args.gen, mode=args.mode,
+                         seed=sd, filter_phi=10, champ_top=3, lose_filter=True)
         g = GPHH(train=train, test=test, filter_=filter_, cfg=cfg)
         res = g.run(verbose=False)
         champ = res.best_tree
 
-        tr_ok, tr_span, tr_coal, tr_detail = eval_tree(champ, train, filter_)
-        te_ok, te_span, te_coal, te_detail = eval_tree(champ, test, filter_)
+        tr_ok, tr_span, tr_coal, tr_detail = eval_tree(champ, train, filter_, mode=args.mode)
+        te_ok, te_span, te_coal, te_detail = eval_tree(champ, test, filter_, mode=args.mode)
         full_hist = [[h['gen'], h['best'], h['mean'], h['worst'], h['so_far']]
                      for h in res.history]
         conv = convergence(res.history)
@@ -139,7 +147,7 @@ def main():
         falsify = {'champ': tr_detail}
         for tag, pol in [('fifo', fifo), ('nearest', nearest),
                          ('minprojct', min_projected_ct), ('maxgap', max_gap)]:
-            _, _, _, d = eval_policy(pol, train, filter_)
+            _, _, _, d = eval_policy(pol, train, filter_, mode=args.mode)
             falsify['manual_' + tag] = d
 
         rec = {
@@ -159,7 +167,7 @@ def main():
         for N in args.test_ns:
             big = [gen_instance(M=20, N=N, abi_var='S', gamma_level='L',
                                 rho=1.0, seed=s) for s in range(1, 3)]
-            b_ok, b_span, b_coal, _ = eval_tree(champ, big, filter_)
+            b_ok, b_span, b_coal, _ = eval_tree(champ, big, filter_, mode=args.mode)
             rec['transfer'][f'N{N}'] = {'ok': f'{b_ok}/2',
                                         'span': round(b_span, 1),
                                         'coal': round(b_coal, 2)}
